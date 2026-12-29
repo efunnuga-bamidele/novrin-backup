@@ -33,6 +33,7 @@ final class Gate: @unchecked Sendable {
     @ObservationIgnored private var gates: [UUID: Gate] = [:]
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var looking: Set<UUID> = []
+    @ObservationIgnored private var again: Set<UUID> = []
     /// Fewer in trials, where nothing is worth protecting.
     @ObservationIgnored var rounds: UInt32?
     var section = Section.backup
@@ -81,15 +82,18 @@ final class Gate: @unchecked Sendable {
     }
     /// The clock and the disks. Not in trials that press the buttons themselves.
     func begin() {
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
         timer?.tolerance = 10
         let c = NSWorkspace.shared.notificationCenter
         for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
-            c.addObserver(forName: n, object: nil, queue: .main) { [weak self] n in let isNew = n.name == NSWorkspace.didMountNotification; MainActor.assumeIsolated { self?.lookAround(isNew: isNew) } }
+            c.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.lookAround() } }
         }
         c.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
-        lookAround(isNew: true)
+        lookAround(isStart: true)
     }
+    /// No more clock.
+    func end() { timer?.invalidate(); timer = nil }
     private func save() {
         saved.plans = plans
         do { try store.save(saved) } catch { say("The app cannot write down its settings: \(error.localizedDescription)") }
@@ -102,15 +106,20 @@ final class Gate: @unchecked Sendable {
         if p != plans[n] { plans[n] = p; save() }
     }
 
-    /// Looks which places are there. `isNew`: a disk was just connected.
-    func lookAround(isNew: Bool = false) {
-        for p in plans where !looking.contains(p.id) {
-            looking.insert(p.id)
+    /// Looks which places are there. A place that was away and is there now may be waited for; at the start every place may be.
+    func lookAround(isStart: Bool = false) {
+        for p in plans {
+            // A disk that comes while the app is looking is looked for once more
+            guard looking.insert(p.id).inserted else { again.insert(p.id); continue }
+            let was = there[p.id] ?? false
             Task {
-                let was = there[p.id] ?? false
-                let now = (try? await apart { _ = try p.spot.open(p.repository) }) != nil
+                var now = false
+                repeat {
+                    again.remove(p.id)
+                    now = (try? await apart { _ = try p.spot.open(p.repository) }) != nil
+                } while again.contains(p.id)
                 (there[p.id], looking) = (now, looking.subtracting([p.id]))
-                if isNew, now, !was, let p = plan(p.id), p.wantsOnConnect() { startByItself(.backup, p.id) }
+                if now, isStart || !was, timer != nil, let p = plan(p.id), p.wantsOnConnect() { startByItself(.backup, p.id) }
             }
         }
     }

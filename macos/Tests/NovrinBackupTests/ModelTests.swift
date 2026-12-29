@@ -70,6 +70,23 @@ import Testing
         m.tick(late); #expect(await wait { m.plan(id)!.states.count == 3 && !m.isWorking })
         #expect(m.there[id] == true)
     }
+    @Test func aDiskThatIsConnected() async throws {
+        defer { end() }
+        let m = model(), id = try await made(m, when: .connected)
+        defer { m.end() }
+        m.begin()
+        #expect(await wait { m.plan(id)!.states.count == 1 && !m.isWorking }, "at the start")
+        m.change(id) { $0.lastState = .now - 7_200 }
+        m.lookAround(); try await Task.sleep(for: .milliseconds(300))
+        #expect(m.plan(id)!.states.count == 1, "it was there all the time")
+        try FileManager.default.moveItem(atPath: base.path + "/disk", toPath: base.path + "/away")
+        m.lookAround(); #expect(await wait { m.there[id] == false })
+        // It comes while the app is looking
+        m.lookAround()
+        try FileManager.default.moveItem(atPath: base.path + "/away", toPath: base.path + "/disk")
+        m.lookAround()
+        #expect(await wait { m.plan(id)!.states.count == 2 && !m.isWorking }, "it came back")
+    }
     @Test func aStoppedBackupStaysStoppedForAWhile() async throws {
         defer { end() }
         for n in 0..<3_000 { write("a/many/\(n % 40)/\(n)", "\(n)") }

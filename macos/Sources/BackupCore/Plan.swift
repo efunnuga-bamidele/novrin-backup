@@ -33,6 +33,12 @@ public struct Spot: Codable, Equatable, Sendable {
             (volume, inside) = (id, String(p.dropFirst(root.count).drop { $0 == "/" }))
         }
     }
+    /// The connected disks, from the system itself: the list of FileManager can lag behind a disk that was connected just now.
+    static func mounts() -> [String] {
+        var all = Array(repeating: Darwin.statfs(), count: Int(max(0, getfsstat(nil, 0, MNT_NOWAIT))) + 16)
+        let n = getfsstat(&all, Int32(all.count * MemoryLayout<Darwin.statfs>.stride), MNT_NOWAIT)
+        return all.prefix(Int(max(0, n))).filter { $0.f_flags & UInt32(MNT_LOCAL) != 0 }.map { withUnsafeBytes(of: $0.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } }
+    }
     /// Opens the folder when it is there and is the backup with this number. Looks only at its old path and on its own disk.
     public func open(_ id: Data) throws -> Place {
         var other = false
@@ -46,8 +52,8 @@ public struct Spot: Codable, Equatable, Sendable {
         }
         if let x = attempt(path) { return x }
         if let volume, let inside {
-            for u in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeUUIDStringKey]) ?? [] where (try? u.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString == volume {
-                if let x = attempt(inside.isEmpty ? u.path : u.appendingPathComponent(inside).path) { return x }
+            for m in Self.mounts() where (try? URL(fileURLWithPath: m, isDirectory: true).resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString == volume {
+                if let x = attempt(inside.isEmpty ? m : (m as NSString).appendingPathComponent(inside)) { return x }
             }
         }
         throw other ? Trouble.anotherBackup : Trouble.gone
