@@ -1,0 +1,207 @@
+import Foundation
+
+/// When a backup is made by itself.
+public enum When: Codable, Equatable, Sendable {
+    case byHand, hourly, daily(hour: Int, minute: Int), weekly(day: Int, hour: Int, minute: Int), connected
+
+    /// The time after `last` at which a backup is due; nil when it does not go by the clock.
+    public func next(after last: Date?, calendar: Calendar = .current) -> Date? {
+        let from = last ?? .distantPast
+        switch self {
+        case .byHand, .connected: return nil
+        case .hourly: return last.map { $0 + 3_600 } ?? from
+        case .daily(let h, let m): return last == nil ? from : calendar.nextDate(after: from, matching: DateComponents(hour: h, minute: m), matchingPolicy: .nextTime)
+        case .weekly(let d, let h, let m): return last == nil ? from : calendar.nextDate(after: from, matching: DateComponents(hour: h, minute: m, weekday: d), matchingPolicy: .nextTime)
+        }
+    }
+}
+public enum Every: String, Codable, Sendable, CaseIterable {
+    case never, day, week, month
+    public var seconds: Double? { switch self { case .never: nil; case .day: 86_400; case .week: 7 * 86_400; case .month: 30 * 86_400 } }
+}
+
+/// Where the folder of a backup is, so that it is found again when its disk gets another name.
+public struct Spot: Codable, Equatable, Sendable {
+    public var path: String
+    /// The disk's own number, which stays the same; and the path on the disk.
+    public var volume: String?, inside: String?
+
+    public init(path: String) {
+        let p = realPath(path) ?? path
+        self.path = p
+        if let v = try? URL(fileURLWithPath: p).resourceValues(forKeys: [.volumeUUIDStringKey, .volumeURLKey]), let id = v.volumeUUIDString, let root = v.volume?.path, p.hasPrefix(root) {
+            (volume, inside) = (id, String(p.dropFirst(root.count).drop { $0 == "/" }))
+        }
+    }
+    /// Opens the folder when it is there and is the backup with this number. Looks only at its old path and on its own disk.
+    public func open(_ id: Data) throws -> Place {
+        var other = false
+        func attempt(_ p: String) -> Place? {
+            guard let x = try? Place(p) else { return nil }
+            if (try? Repository.identity(x)) == id { return x }
+            // Both key files damaged: said by whoever opens it
+            if case .some(Trouble.damagedKeys) = Result(catching: { try Repository.identity(x) }).failure as? Trouble { return x }
+            other = true
+            return nil
+        }
+        if let x = attempt(path) { return x }
+        if let volume, let inside {
+            for u in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeUUIDStringKey]) ?? [] where (try? u.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString == volume {
+                if let x = attempt(inside.isEmpty ? u.path : u.appendingPathComponent(inside).path) { return x }
+            }
+        }
+        throw other ? Trouble.anotherBackup : Trouble.gone
+    }
+}
+extension Result { var failure: Failure? { if case .failure(let e) = self { e } else { nil } } }
+
+/// What the app remembers about one backup.
+public struct Plan: Codable, Equatable, Sendable, Identifiable {
+    public struct Known: Codable, Equatable, Sendable { public var name: String, date: Date }
+    public var id = UUID()
+    public var folders: [String] = [], leaveOut: [String] = []
+    public var spot: Spot, repository: Data
+    public var when = When.daily(hour: 20, minute: 0), rule = Rule()
+    public var testsAfter = true, testEvery = Every.week, testsAll = false
+    /// Warn when the last backup is older than this.
+    public var oldDays = 7
+    /// The password is in the Keychain because the user switched that on.
+    public var remembers = false
+    // What happened
+    public var made = Date.now
+    public var lastState: Date?, lastTry: Date?, lastTrouble: String?
+    public var lastFiles: UInt64 = 0, lastBytes: UInt64 = 0, lastAdded: UInt64 = 0
+    public var notes: [Omission] = [], noteCount = 0
+    public var states: [Known] = []
+    /// States that are gone without this app having deleted them.
+    public var lost: [Date] = []
+    public var tests: [Check.Result] = []
+    /// What cannot be brought back, by what is known now.
+    public var affected: [Check.Affected] = [], affectedCount = 0
+    /// Files that looked unchanged but were different; the next backup reads everything again.
+    public var readsAll = false
+    public var lastThin: Date?, thinTrouble: String?
+    public var size: Int64 = 0, free: Int64?, total: Int64?
+
+    public init(folders: [String], spot: Spot, repository: Data) { (self.folders, self.spot, self.repository) = (folders, spot, repository) }
+    public var name: String { (spot.path as NSString).pathComponents.dropFirst().first == "Volumes" ? (spot.path as NSString).pathComponents.dropFirst(2).first ?? "Backup" : ((spot.path as NSString).deletingLastPathComponent as NSString).lastPathComponent }
+    public var lastSample: Check.Result? { tests.first { $0.kind == .sample } }
+    public var lastFull: Check.Result? { tests.first { $0.kind == .everything && !$0.isStopped } }
+
+    /// Whether a backup should start now. After a failure half an hour goes by first.
+    public func isDue(_ now: Date = .now, calendar: Calendar = .current) -> Bool {
+        guard !folders.isEmpty, let next = when.next(after: lastState, calendar: calendar), next <= now else { return false }
+        if let lastTry, lastTrouble != nil, now.timeIntervalSince(lastTry) < 1_800, now >= lastTry { return false }
+        return true
+    }
+    /// Whether it should start because its disk was just connected.
+    public func wantsOnConnect(_ now: Date = .now) -> Bool {
+        guard !folders.isEmpty else { return false }
+        if when == .connected { return lastState.map { now.timeIntervalSince($0) > 3_600 || $0 > now } ?? true }
+        return when.next(after: lastState).map { $0 <= now } ?? false
+    }
+    public func isTestDue(_ now: Date = .now) -> Bool {
+        guard lastState != nil, let s = testEvery.seconds else { return false }
+        let last = (testsAll ? tests.first { $0.kind == .everything } : tests.first)?.date ?? made
+        return now.timeIntervalSince(last) > s
+    }
+
+    public struct Warning: Equatable, Sendable, Identifiable { public var text: String, isBad: Bool; public var id: String { text } }
+    /// Everything the user should know, the worst first. `isThere`: whether the place was found just now.
+    public func warnings(isThere: Bool, now: Date = .now) -> [Warning] {
+        var w: [Warning] = []
+        func bad(_ s: String) { w.append(Warning(text: s, isBad: true)) }
+        if affectedCount > 0 { bad("The backup is damaged: \(affectedCount.formatted()) \(affectedCount == 1 ? "file" : "files") cannot be brought back whole. They are named under Tests. If they are still on this Mac, the next backup saves them again.") }
+        if let t = tests.first, !t.others.isEmpty { bad(t.others.joined(separator: " ")) }
+        if let t = tests.first, !t.different.isEmpty { bad("\(t.different.count) \(t.different.count == 1 ? "file is" : "files are") not the same in the backup as on this Mac. The next backup reads every file again.") }
+        if !lost.isEmpty { bad("\(lost.count) \(lost.count == 1 ? "state is" : "states are") gone from the backup, and this app did not delete \(lost.count == 1 ? "it" : "them").") }
+        if let last = lastState { let d = now.timeIntervalSince(last) / 86_400; if d > Double(oldDays) { bad("The last backup is \(Int(d)) days old.") } } else if !folders.isEmpty { bad("There is no backup yet.") }
+        if let lastTrouble { bad("The last try failed: \(lastTrouble)") }
+        if !isThere { w.append(Warning(text: "The place of the backup is not connected.", isBad: lastState.map { now.timeIntervalSince($0) > Double(oldDays) * 86_400 } ?? true)) }
+        if let free, let total, lastTrouble != Trouble.full.errorDescription, free < min(10_000_000_000, total / 20) { bad("The disk of the backup is nearly full: \(free.formatted(.byteCount(style: .file))) left.") }
+        if noteCount > 0 { w.append(Warning(text: "\(noteCount.formatted()) \(noteCount == 1 ? "thing was" : "things were") not saved, or not well. They are named below.", isBad: true)) }
+        if let thinTrouble { w.append(Warning(text: thinTrouble, isBad: false)) }
+        return w
+    }
+}
+
+/// Does the work for a plan and writes down in it what happened. Runs on the thread it is called on.
+public struct Work: Sendable {
+    public var owner: String, cache: URL?
+    public init(owner: String, cache: URL?) { (self.owner, self.cache) = (owner, cache) }
+
+    public func open(_ p: Plan, _ keys: Keys) throws -> Repository {
+        let r = try Repository.open(try p.spot.open(p.repository), keys: keys, id: p.repository, cache: cache)
+        try r.refresh()
+        return r
+    }
+    /// The keys, from the password or the code.
+    public func unlock(_ p: Plan, _ s: Repository.Secret) throws -> Keys {
+        let place = try p.spot.open(p.repository)
+        return try { switch s { case .password(let w): try Repository.open(place, password: w); case .code(let c): try Repository.open(place, code: c) } }().keys
+    }
+
+    private func lookedAt(_ r: Repository, _ p: inout Plan) {
+        let there = Set(r.states.map(\.name)).union(r.badStates)
+        for k in p.states where !there.contains(k.name) && !p.lost.contains(k.date) { p.lost.append(k.date) }
+        remember(r, &p)
+    }
+    private func remember(_ r: Repository, _ p: inout Plan) {
+        let old = p.states
+        p.states = r.states.map { .init(name: $0.name, date: $0.started) } + r.badStates.compactMap { n in old.first { $0.name == n } }
+        (p.size, p.free, p.total) = (r.size, r.place.free, r.place.total)
+        p.spot.path = r.place.path
+    }
+    private func add(_ t: Check.Result, _ p: inout Plan) {
+        p.tests.insert(t, at: 0)
+        // The newest full test stays, however many samples come after it
+        let full = p.tests.first { $0.kind == .everything && !$0.isStopped }
+        p.tests = Array(p.tests.prefix(60))
+        if let full, !p.tests.contains(full) { p.tests.append(full) }
+        if !t.different.isEmpty { p.readsAll = true }
+    }
+    private func countDamage(_ r: Repository, _ p: inout Plan) throws { (p.affected, p.affectedCount) = try Check.known(r) }
+
+    /// A backup, then the test of a sample, then once a day the thinning.
+    public func backUp(_ p: inout Plan, _ keys: Keys, thorough: Bool = false, now: Date = .now, watch: Watch = Watch(), mayThin: () -> Bool = { true }) throws {
+        p.lastTry = now
+        do {
+            let r = try open(p, keys)
+            lookedAt(r, &p)
+            let lock = try Lock(r.place, owner: owner)
+            defer { lock.release(); try? r.saveCache() }
+            let b = try Backup.run(r, folders: p.folders, leaveOut: p.leaveOut, thorough: thorough || p.readsAll, lock: lock, watch: watch)
+            (p.lastState, p.lastTrouble) = (b.state.started, nil)
+            (p.lastFiles, p.lastBytes, p.lastAdded) = (b.state.files, b.state.bytes, b.state.added)
+            (p.notes, p.noteCount) = (Array(b.state.notes.prefix(2_000)), Int(b.state.noteCount))
+            if thorough || p.readsAll { p.readsAll = false }
+            remember(r, &p)
+            // From here on the backup is made; what follows can fail without making it undone
+            do {
+                if p.testsAfter { let t = try Check.sample(r, after: b, watch: watch); add(t, &p); if !t.isGood || p.affectedCount > 0 { try countDamage(r, &p) } } else if p.affectedCount > 0 { try countDamage(r, &p) }
+                if p.rule.isOn, p.lastThin.map({ now.timeIntervalSince($0) > 86_000 || $0 > now }) ?? true, mayThin() { try thin(r, lock, &p, now, watch) }
+            } catch Trouble.stopped { } catch { p.thinTrouble = "After the backup something went wrong: \(error.localizedDescription)" }
+        } catch Trouble.stopped { throw Trouble.stopped } catch { p.lastTrouble = error.localizedDescription; throw error }
+    }
+    private func thin(_ r: Repository, _ lock: Lock, _ p: inout Plan, _ now: Date, _ watch: Watch) throws {
+        defer { remember(r, &p) }
+        let t = try Thinning.run(r, p.rule, lock: lock, now: now, known: Dictionary(p.states.map { ($0.name, $0.date) }, uniquingKeysWith: { a, _ in a }), watch: watch)
+        (p.lastThin, p.thinTrouble) = (now, t.trouble)
+        if t.states > 0, p.affectedCount > 0 { try countDamage(r, &p) }
+    }
+    public func thin(_ p: inout Plan, _ keys: Keys, now: Date = .now, watch: Watch = Watch()) throws {
+        let r = try open(p, keys)
+        lookedAt(r, &p)
+        let lock = try Lock(r.place, owner: owner)
+        defer { lock.release(); try? r.saveCache() }
+        try thin(r, lock, &p, now, watch)
+    }
+    public func test(_ p: inout Plan, _ keys: Keys, everything: Bool, watch: Watch = Watch()) throws {
+        let r = try open(p, keys)
+        lookedAt(r, &p)
+        defer { try? r.saveCache() }
+        let t = everything ? try Check.everything(r, watch: watch) : try Check.sample(r, watch: watch)
+        add(t, &p)
+        if everything, !t.isStopped { (p.affected, p.affectedCount) = (t.affected, t.affectedCount) } else if !t.isGood || p.affectedCount > 0 { try countDamage(r, &p) }
+    }
+}
