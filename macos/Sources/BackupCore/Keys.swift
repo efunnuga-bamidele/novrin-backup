@@ -82,20 +82,26 @@ struct KeyFile: Equatable {
         return w.data + Data(SHA256.hash(data: w.data))
     }
 
-    /// Puts a slot in place of the old one of this kind.
-    mutating func set(_ kind: Kind, _ secret: String, main: SymmetricKey, rounds: UInt32) throws {
+    /// Adds a slot; the ones that are there keep working until `keep` is called.
+    mutating func add(_ kind: Kind, _ secret: String, main: SymmetricKey, rounds: UInt32) throws {
         var s = Slot(kind: kind.rawValue, derivation: 1, rounds: rounds, salt: .random(32), nonce: Data(), wrapped: Data())
         let b = try AES.GCM.seal(main.withUnsafeBytes { Data($0) }, using: Self.derive(secret, salt: s.salt, rounds: rounds), authenticating: Self.magic + id + s.head)
         (s.nonce, s.wrapped) = (Data(b.nonce), b.ciphertext + b.tag)
-        slots.removeAll { $0.kind == kind.rawValue }
+        // Codes that were shown but never confirmed do not pile up; the oldest is the one that was
+        let same = slots.filter { $0.kind == kind.rawValue }
+        if same.count >= 8 { slots.removeAll { $0.kind == kind.rawValue && $0 != same[0] } }
         slots.append(s)
     }
+    /// Leaves only this slot of its kind.
+    mutating func keep(_ s: Slot) { slots.removeAll { $0.kind == s.kind && $0 != s } }
 
-    func open(_ kind: Kind, _ secret: String) throws -> SymmetricKey? {
+    func open(_ kind: Kind, _ secret: String) throws -> SymmetricKey? { try find(kind, secret)?.main }
+    /// The slot that this secret opens, and what is in it.
+    func find(_ kind: Kind, _ secret: String) throws -> (slot: Slot, main: SymmetricKey)? {
         for s in slots where s.kind == kind.rawValue {
             guard s.derivation == 1, s.rounds <= Self.mostRounds else { throw Trouble.newerFormat }
             guard s.rounds > 0, let b = try? AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: s.nonce), ciphertext: s.wrapped.dropLast(16), tag: s.wrapped.suffix(16)) else { continue }
-            if let k = try? AES.GCM.open(b, using: Self.derive(secret, salt: s.salt, rounds: s.rounds), authenticating: Self.magic + id + s.head) { return SymmetricKey(data: k) }
+            if let k = try? AES.GCM.open(b, using: Self.derive(secret, salt: s.salt, rounds: s.rounds), authenticating: Self.magic + id + s.head) { return (s, SymmetricKey(data: k)) }
         }
         return nil
     }

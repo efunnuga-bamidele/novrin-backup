@@ -87,6 +87,59 @@ import Testing
         m.lookAround()
         #expect(await wait { m.plan(id)!.states.count == 2 && !m.isWorking }, "it came back")
     }
+    /// The disk was there first, the password came later; or a sheet was open.
+    @Test func aDiskThatWasConnectedWhileLocked() async throws {
+        defer { end() }
+        let first = model(), id = try await made(first, when: .connected), m = model()
+        defer { m.end() }
+        m.begin()
+        #expect(await wait { m.there[id] == true })
+        #expect(m.jobs.isEmpty)
+        m.sheet = .unlock(id)
+        #expect(await m.unlock(id, .password("correct horse"), remember: false) == nil)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(m.jobs.isEmpty && m.plan(id)!.states.isEmpty, "the sheet is still open")
+        m.sheet = nil
+        #expect(await wait { m.plan(id)!.states.count == 1 && !m.isWorking })
+        // Once is enough
+        m.sheet = .code(id); m.sheet = nil; try await Task.sleep(for: .milliseconds(200))
+        #expect(m.plan(id)!.states.count == 1 && m.jobs.isEmpty)
+    }
+    /// How a backup was thinned is not known when it is opened anew, so nothing is deleted.
+    @Test func openingAgainDeletesNothing() async throws {
+        defer { end() }
+        let m = model(), id = try await made(m)
+        m.change(id) { $0.rule.isOn = false }
+        for n in 0..<4 { write("a/one.txt", "\(n)"); m.run(.backup, id); await done(m) }
+        let all = m.plan(id)!.states.count
+        m.takeOut(id)
+        #expect(await m.openExisting(path("disk/Novrin Backup"), .password("correct horse"), remember: false) == nil)
+        let new = try #require(m.current)
+        // Years later by the rule: with it only the newest would stay
+        m.change(new) { $0.folders = [path("a")]; ($0.rule.hours, $0.rule.days, $0.rule.weeks, $0.rule.months) = (0, 0, 0, 0) }
+        m.run(.backup, new); await done(m)
+        #expect(all == 4 && m.plan(new)!.states.count == 5 && !m.plan(new)!.rule.isOn)
+    }
+    @Test func whatWasNotBroughtBackStaysOnTheScreen() async throws {
+        defer { end() }
+        let m = model(), id = try await made(m), b = m.browser
+        m.run(.backup, id); await done(m)
+        m.section = .restore; b.refresh()
+        #expect(await wait { b.rows.count == 1 && !b.isLoading })
+        b.bring([.init(b.rows[0].entry, path: b.rows[0].path)], path("disk/Novrin Backup") + "/../..", .keepBoth); await done(m)
+        #expect(b.result != nil)
+        m.section = .backup
+        m.run(.backup, id); await done(m)
+        m.lock(id)
+        #expect(b.result != nil)
+    }
+    @Test func nothingStartsWhileQuitting() async throws {
+        defer { end() }
+        let m = model(), id = try await made(m)
+        await m.finish()
+        m.run(.backup, id)
+        #expect(m.jobs.isEmpty)
+    }
     @Test func aStoppedBackupStaysStoppedForAWhile() async throws {
         defer { end() }
         for n in 0..<3_000 { write("a/many/\(n % 40)/\(n)", "\(n)") }
@@ -131,7 +184,10 @@ import Testing
         defer { end() }
         let m = model(), id = try await made(m)
         m.run(.backup, id); await done(m)
-        let code = try await m.makeCode(id).get()
+        let older = try await m.makeCode(id).get(), code = try await m.makeCode(id).get()
+        await m.confirmCode(id, code)
+        #expect(m.messages.isEmpty)
+        #expect(await m.unlock(id, .code(older), remember: false) == Trouble.wrongCode.errorDescription)
         m.takeOut(id)
         #expect(await m.openExisting(path("disk/Novrin Backup"), .code("ABCD"), remember: false) != nil)
         #expect(await m.openExisting(path("disk"), .code(code), remember: false) == Trouble.notABackup.errorDescription)

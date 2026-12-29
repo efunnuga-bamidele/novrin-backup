@@ -70,7 +70,8 @@ public final class Restore {
         if at >= 0 { close(at) }
         do { for i in items { try me.item(i.entry, i.path, in: fd, isTop: true) } } catch Trouble.stopped { me.r.isStopped = true }
         // Onto the disk; servers may not know this
-        _ = sync_volume_np(target, SYNC_VOLUME_WAIT)
+        let e = sync_volume_np(target, SYNC_VOLUME_WAIT), code = e < 0 ? errno : e
+        if [EIO, ENOSPC, EDQUOT].contains(code) { me.partly(target, "Perhaps not everything has reached the disk", code) }
         return me.r
     }
 
@@ -106,7 +107,7 @@ public final class Restore {
         try tick(path)
         switch e.kind {
         case .folder: try self.folder(e, path, in: folder, isTop)
-        case .link: link(e, path, in: folder, isTop)
+        case .link: try link(e, path, in: folder, isTop)
         case .file: try file(e, path, in: folder, isTop)
         }
     }
@@ -126,13 +127,13 @@ public final class Restore {
         undress(e, fd, path)
     }
 
-    private func link(_ e: Entry, _ path: String, in parent: Int32, _ isTop: Bool) {
+    private func link(_ e: Entry, _ path: String, in parent: Int32, _ isTop: Bool) throws {
         let (name, code) = place(e.name, isTop: isTop, path) { n in n.c { n in e.goesTo.c { symlinkat($0, parent, n) } } == 0 ? 0 : errno }
         guard let name else { if code == EEXIST { r.left += 1 } else { fail(path, String(cString: strerror(code))) }; return }
         r.files += 1
         guard let fd = try? Original.open(parent, name, O_SYMLINK) else { return }
         defer { close(fd) }
-        for a in e.attributes { if case .here(let v) = a.value, a.name.c({ n in v.withUnsafeBytes { fsetxattr(fd, n, $0.baseAddress, v.count, 0, 0) } }) != 0, errno != ENOTSUP { partly(path, "Attribute", errno) } }
+        for a in e.attributes { if let v = try value(a, path), a.name.c({ n in v.withUnsafeBytes { fsetxattr(fd, n, $0.baseAddress, v.count, 0, 0) } }) != 0, errno != ENOTSUP { partly(path, "Attribute", errno) } }
         _ = name.c { fchmodat(parent, $0, mode_t(e.mode & 0o777), AT_SYMLINK_NOFOLLOW) }
         times(e) { list, p, n in name.c { setattrlistat(parent, $0, list, p, n, UInt32(FSOPT_NOFOLLOW)) } }
         _ = fchflags(fd, e.flags)
@@ -145,8 +146,8 @@ public final class Restore {
         let temp = Data(".novrin-restore-\(Data.random(8).hex)".utf8)
         let fd = temp.c { openat(parent, $0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600) }
         guard fd >= 0 else { let c = errno; try full(c); return fail(path, String(cString: strerror(c))) }
-        defer { close(fd) }
-        var isDone = false
+        var isOpen = true, isDone = false
+        defer { if isOpen { close(fd) } }
         defer { if !isDone { _ = temp.c { unlinkat(parent, $0, 0) } } }
 
         var size: UInt64 = 0
@@ -166,7 +167,9 @@ public final class Restore {
         if ftruncate(fd, off_t(size)) != 0 { let c = errno; try full(c); return fail(path, String(cString: strerror(c))) }
         try dress(e, fd, path)
 
-        if isTaken, clash == .replace, there.st_mode & S_IFMT != S_IFDIR {
+        // Only the file that was there when the user chose to replace it. What came meanwhile stays, and this one gets another name
+        var now = stat()
+        if isTaken, clash == .replace, there.st_mode & S_IFMT != S_IFDIR, e.name.c({ fstatat(parent, $0, &now, AT_SYMLINK_NOFOLLOW) }) == 0, there.st_ino == now.st_ino, there.st_mode == now.st_mode, Original.isSame(there, now) {
             do { try discard(URL(fileURLWithPath: target).appendingPathComponent(e.title)) } catch { return fail(path, "The file that is there could not be moved to the Trash, so it was not replaced: \(error.localizedDescription)") }
         }
         let (name, code) = place(e.name, isTop: isTop, path) { n in Self.move(temp, n, parent) }
@@ -174,6 +177,9 @@ public final class Restore {
         isDone = true
         // These can forbid the renaming, so they come after it
         undress(e, fd, path)
+        isOpen = false
+        // Some servers say only now that there was no room
+        if close(fd) != 0 { return fail(path, "The file may not be whole where it is now: \(String(cString: strerror(errno)))") }
         r.files += 1
         r.bytes += size
         progress.files += 1
@@ -204,15 +210,20 @@ public final class Restore {
         return 0
     }
 
+    /// The content of an attribute, or nil when it is damaged.
+    private func value(_ a: Entry.Attribute, _ path: String) throws -> Data? {
+        switch a.value {
+        case .here(let d): return d
+        case .blocks(_, let ids):
+            var v = Data()
+            do { for i in ids { v.append(try repo.read(i)) } } catch let t as Trouble { switch t { case .damaged, .missing: partly(path, "Attribute “\(String(decoding: a.name, as: UTF8.self))” is damaged", EIO); return nil; default: throw t } }
+            return v
+        }
+    }
     /// Attributes, owner, permissions, times.
     private func dress(_ e: Entry, _ fd: Int32, _ path: String) throws {
         for a in e.attributes {
-            var v = Data()
-            switch a.value {
-            case .here(let d): v = d
-            case .blocks(_, let ids):
-                do { for i in ids { v.append(try repo.read(i)) } } catch let t as Trouble { switch t { case .damaged, .missing: partly(path, "Attribute “\(String(decoding: a.name, as: UTF8.self))” is damaged", EIO); continue; default: throw t } }
-            }
+            guard let v = try value(a, path) else { continue }
             if a.name.c({ n in v.withUnsafeBytes { fsetxattr(fd, n, $0.baseAddress, v.count, 0, 0) } }) != 0 { let c = errno; try full(c); partly(path, "Attribute “\(String(decoding: a.name, as: UTF8.self))”", c) }
         }
         var mode = e.mode & 0o7777, s = stat()

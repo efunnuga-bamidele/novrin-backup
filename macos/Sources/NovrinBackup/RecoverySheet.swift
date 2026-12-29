@@ -35,12 +35,13 @@ import AppKit
         // Only for the user
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: u.path)
     }
-    static func print(_ t: NSAttributedString) {
+    /// False when the user cancelled.
+    static func print(_ t: NSAttributedString) -> Bool {
         let i = NSPrintInfo()
         (i.topMargin, i.leftMargin, i.rightMargin, i.bottomMargin) = (56, 56, 56, 56)
         i.horizontalPagination = .fit
         let o = NSPrintOperation(view: view(t), printInfo: i)
         o.jobTitle = "Recovery sheet"
-        o.run()
+        return o.run()
     }
 }

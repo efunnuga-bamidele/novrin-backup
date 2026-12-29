@@ -43,7 +43,7 @@ Only Apple's CryptoKit and CommonCrypto. Nothing of our own.
 4. Every pack and every state has a random **salt** of 32 bytes and with it a **key of its own**: HKDF-SHA256 with the `pack` or `state` key as input, the salt as salt and the info `novrin-backup/1/file`. Inside one file nonces are counted, so that no nonce is ever used twice with one key. The name of the file is its salt in hex.
 5. A block's **ID** is HMAC-SHA256 with the `block-id` key over its plain content. After opening a block the reader works its ID out again.
 
-Recovery sheet: 20 random bytes as 32 letters of Crockford's base 32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, first bit first), and 4 more to notice typing errors: the first 20 bits of SHA-256 of the 32 letters as ASCII. The 32 letters (without the 4) are used just like a password, in a slot of their own. Making a new sheet makes the old one useless, for this folder and not for earlier copies of it.
+Recovery sheet: 20 random bytes as 32 letters of Crockford's base 32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, first bit first), and 4 more to notice typing errors: the first 20 bits of SHA-256 of the 32 letters as ASCII. The 32 letters (without the 4) are used just like a password, in a slot of their own. A new sheet makes the old one useless, for this folder and not for earlier copies of it, but only once the user has said that the new one is printed or saved: until then both slots are there.
 
 ## Format, version 1
 
@@ -77,7 +77,7 @@ each slot:
 SHA-256 of all before      32 bytes; only to tell damage from a wrong password
 ```
 
-Each writing of a slot has a new salt, so its key is used once. If the two copies differ and both are whole, a password that opens either of them is right.
+Each writing of a slot has a new salt, so its key is used once. There can be several slots of one kind: a new password or code is first added to both copies, and only then is the old one taken out. If that breaks off, the old one still works. If the two copies differ and both are whole, a password that opens either of them is right.
 
 ### Pack
 
@@ -195,10 +195,14 @@ Order:
 
 A crash at any point leaves states that are whole; what is left over goes the next time. Only files whose names have exactly the app's form are ever deleted, and a pack only when its directory opened with the key of this backup.
 
+If a state is missing that the app did not delete, no pack is deleted until the user has said that they know: the state may come back. A pack that is about to go does not count as the other copy of a block.
+
+A backup that is opened anew (another Mac, or taken out of the list) starts with thinning off, because the rule is not written in the backup.
+
 ## Restoring
 
 - Into a folder the user picks. Each file is written under a temporary name, and gets its real name only when all its blocks were right, and only if nothing has that name (`RENAME_EXCL`).
-- If something is there, the app asks: keep both (the restored one gets “(restored)” in its name), leave it, or, only for files, replace; the replaced file goes to the Trash. Without a Trash nothing is replaced.
+- If something is there, the app asks: keep both (the restored one gets “(restored)” in its name), leave it, or, only for files, replace; the replaced file goes to the Trash, and only if it is still the one that was there at the start. Without a Trash nothing is replaced.
 - A file with a damaged block is not written at all, but named.
 - Times, permissions, access lists, attributes, flags are put back. Owner and group only as far as macOS allows a normal user; if the owner cannot be put back, the marks “run as owner/group” are dropped. Files with several names (hard links) come back as separate files. Holes in sparse files come back as holes where possible.
 - Names that differ only in capitals, on a disk that takes them as equal, get a number.
@@ -210,7 +214,7 @@ A crash at any point leaves states that are whole; what is left over goes the ne
 - The app asks macOS to read from the disk and not from memory (`F_NOCACHE`); what a disk or server has in a memory of its own cannot be ruled out.
 - The word “checked” is only used for what was read back. A backup by itself is called “saved”.
 
-**Damage.** The app names every file in every state that needs a block that is damaged or missing. Such a block counts as not there: if the file is still on the Mac, the next backup reads it again and stores the block anew, and the old states are whole again too. Damaged packs are not deleted.
+**Damage.** The app names every file in every state that needs a block that is damaged or missing. Such a block counts as not there: if the file is still on the Mac, the next backup reads it again and stores the block anew, and the old states are whole again too. A damaged folder listing is different: an old state gets it back only if it comes out exactly the same, otherwise that folder stays lost in the old state and is named. Damaged packs are not deleted.
 
 ## In the app's own folder
 
@@ -220,11 +224,13 @@ The password is kept only in memory, as the main key, while the app is open. Wit
 
 ## Times
 
-Hourly, daily or weekly at a time, or when the disk is connected; only while the app is open. A time that was missed is made up for when the app is open again and the place is there. After a try that failed or was stopped it waits 30 minutes; after a test that failed or was stopped, 6 hours. When something is due the app first looks whether the place is there; a place that is not connected is a warning, not a failure. Nothing starts by itself while a sheet about the password or the recovery code is open, or while the backup is locked.
+Hourly, daily or weekly at a time, or when the disk is connected; only while the app is open. A time that was missed is made up for when the app is open again and the place is there. After a try that failed or was stopped it waits 30 minutes; after a test that failed or was stopped, 6 hours. When something is due the app first looks whether the place is there; a place that is not connected is a warning, not a failure. Nothing starts by itself while a sheet about the password or the recovery code is open, or while the backup is locked; a disk that was connected meanwhile is remembered, and the backup starts afterwards. A last backup dated in the future (a wrong clock) counts as none.
 
 Quitting stops a running backup, test or restore between two blocks and waits for it. What a stopped backup had already written is used by the next one or cleaned up by the thinning.
 
-Warnings: last backup older than the user's limit (7 days at first), place missing, disk full or nearly full, files not saved, states missing, damage.
+Damage stays named until it is over, not only until the next good sample. A block marked as damaged is tried again when nothing else has it, and a full test takes back marks that are no longer true (a bad cable).
+
+Warnings: last backup older than the user's limit (7 days at first), or dated in the future, place missing, disk full or nearly full, files not saved, states missing, damage.
 
 ## The window
 

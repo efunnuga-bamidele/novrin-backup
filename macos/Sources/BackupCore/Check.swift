@@ -23,9 +23,15 @@ public enum Check {
         public var affected: [Affected] = [], affectedCount = 0
         /// Files that look unchanged on the Mac but have another content there.
         public var different: [String] = []
+        /// Damaged files with the keys; also in `others`.
+        public var keyFiles: [String] = []
         /// Damage that is not in a file: a state, the keys.
         public var others: [String] = []
-        public var isGood: Bool { affectedCount == 0 && different.isEmpty && others.isEmpty }
+        /// Damaged places in the backup, whether a file needs them or not. Only the full test finds them.
+        public var spots = 0
+        public var isGood: Bool { affectedCount == 0 && different.isEmpty && others.isEmpty && spots == 0 }
+        /// No damage, but not much was looked at either.
+        public var saysLittle: Bool { isGood && (isStopped || kind == .sample && files == 0) }
         public var id: Date { date }
         init(_ k: Kind) { kind = k }
 
@@ -43,6 +49,7 @@ public enum Check {
             if isStopped { s += " Stopped before the end; the rest was not looked at." }
             if isGood { return s + (files > 0 || kind == .everything ? " No damage was found in it." : "") }
             if affectedCount > 0 { s += " \(n(affectedCount, "file cannot", "files cannot")) be brought back whole." }
+            if spots > 0, affectedCount == 0 { s += " \(n(spots, "damaged place was", "damaged places were")) found. " + (isStopped ? "Which files need them is only known after the whole test." : "No file is lost by that, but the disk may be failing.") }
             if !different.isEmpty { s += " \(n(different.count, "file is", "files are")) not the same as on this Mac." }
             if !others.isEmpty { s += " " + others.joined(separator: " ") }
             return s
@@ -189,13 +196,14 @@ public enum Check {
             for n in ["keys", "keys-copy"] {
                 if (try? KeyFile(try repo.place.read(n, most: 1 << 16))) == nil { if !repo.place.isThere { throw Trouble.gone }; r.others.append("The file “\(n)” is damaged; the other copy still works. The next backup mends it.") }
             }
+            r.keyFiles = r.others
             for name in repo.packs.keys.sorted() {
                 do {
-                    for b in try pack(repo, name, watch: watch, { n in
+                    repo.mark(name, bad: try pack(repo, name, watch: watch, { n in
                         r.bytes += UInt64(n)
                         progress.bytes += UInt64(n) + 16
                         watch.tell(progress)
-                    }) { repo.markBad(name, b) }
+                    }))
                 } catch Trouble.damaged { repo.markBad(wholePack: name) } catch Trouble.missing { repo.markBad(wholePack: name) }
             }
             repo.settle()
@@ -204,6 +212,7 @@ public enum Check {
             let (all, bad, count) = try affected(repo, watch: watch)
             (r.files, r.affected, r.affectedCount) = (all, bad, count)
         } catch Trouble.stopped { r.isStopped = true; repo.settle() }
+        r.spots = repo.spotsBad
         r.finished = .now
         return r
     }

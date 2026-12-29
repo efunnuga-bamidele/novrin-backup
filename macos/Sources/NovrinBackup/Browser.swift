@@ -32,6 +32,7 @@ import SwiftUI
     private(set) var isRestoring = false
     private(set) var progress = Progress()
     @ObservationIgnored private(set) var stop = Stop()
+    /// Stays until the user closes it: it names what was not brought back.
     var result: Restore.Result?
     var resultFolder: String?
     /// Names that are taken; the user is asked what to do.
@@ -41,7 +42,7 @@ import SwiftUI
 
     init(_ m: BackupModel) { model = m }
 
-    func reset() { turn += 1; asked += 1; (shelf, states, rows, hits, trouble, result, look) = (nil, [], [], nil, nil, nil, nil); steps = []; picked = []; question = ""; isLoading = false; state = nil }
+    func reset() { turn += 1; asked += 1; (shelf, states, rows, hits, trouble, look) = (nil, [], [], nil, nil, nil); steps = []; picked = []; question = ""; isLoading = false; state = nil }
     /// Something was written, or another backup is looked at.
     func changed() { if model.section == .restore { refresh() } else { reset() } }
     /// Opens the backup, or looks again after something was written.

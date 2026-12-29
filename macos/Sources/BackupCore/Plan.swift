@@ -87,6 +87,8 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
     public var tests: [Check.Result] = []
     /// What cannot be brought back, by what is known now.
     public var affected: [Check.Affected] = [], affectedCount = 0
+    /// States that are there but do not open; damaged places no file needs; damaged key files. They stay named until that is over.
+    public var damagedStates = 0, spots = 0, others: [String] = []
     /// Files that looked unchanged but were different; the next backup reads everything again.
     public var readsAll = false
     public var lastThin: Date?, thinTrouble: String?
@@ -99,9 +101,11 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
     public var lastSample: Check.Result? { tests.first { $0.kind == .sample } }
     public var lastFull: Check.Result? { tests.first { $0.kind == .everything && !$0.isStopped } }
 
+    /// A time later than now was written while the clock was wrong. Nothing waits for it to come.
+    static func isAhead(_ d: Date, _ now: Date) -> Bool { d.timeIntervalSince(now) > 3_600 }
     /// Whether a backup should start now. After a try that failed or was stopped half an hour goes by first.
     public func isDue(_ now: Date = .now, calendar: Calendar = .current) -> Bool {
-        guard !folders.isEmpty, let next = when.next(after: lastState, calendar: calendar), next <= now else { return false }
+        guard !folders.isEmpty, let next = when.next(after: lastState.flatMap { Self.isAhead($0, now) ? nil : $0 }, calendar: calendar), next <= now else { return false }
         if let lastTry, lastTry > lastState ?? .distantPast, now.timeIntervalSince(lastTry) < 1_800, now >= lastTry { return false }
         return true
     }
@@ -115,7 +119,7 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
         guard lastState != nil, let s = testEvery.seconds else { return false }
         if let lastTestTry, now >= lastTestTry, now.timeIntervalSince(lastTestTry) < 6 * 3_600 { return false }
         let last = tests.first { !$0.isStopped && (!testsAll || $0.kind == .everything) }?.date ?? made
-        return now.timeIntervalSince(last) > s
+        return now.timeIntervalSince(last) > s || Self.isAhead(last, now)
     }
 
     /// Takes over what happened in a piece of work, and leaves what the user may have changed meanwhile.
@@ -124,6 +128,7 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
         (lastFiles, lastBytes, lastAdded) = (x.lastFiles, x.lastBytes, x.lastAdded)
         (notes, noteCount, states, lost, tests) = (x.notes, x.noteCount, x.states, x.lost, x.tests)
         (affected, affectedCount, readsAll, lastThin, thinTrouble) = (x.affected, x.affectedCount, x.readsAll, x.lastThin, x.thinTrouble)
+        (damagedStates, spots, others) = (x.damagedStates, x.spots, x.others)
         (size, free, total, spot, lastTestTry, testTrouble) = (x.size, x.free, x.total, x.spot, x.lastTestTry, x.testTrouble)
     }
 
@@ -137,15 +142,18 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
         var w: [Warning] = []
         func bad(_ s: String) { w.append(Warning(text: s, isBad: true)) }
         if affectedCount > 0 { bad("The backup is damaged: \(affectedCount.formatted()) \(affectedCount == 1 ? "file" : "files") cannot be brought back whole. They are named under Tests. If they are still on this Mac, the next backup saves them again.") }
-        if let t = tests.first, !t.others.isEmpty { bad(t.others.joined(separator: " ")) }
-        if let t = tests.first, !t.different.isEmpty { bad("\(t.different.count) \(t.different.count == 1 ? "file is" : "files are") not the same in the backup as on this Mac. The next backup reads every file again.") }
+        if damagedStates > 0 { bad("\(damagedStates) \(damagedStates == 1 ? "state" : "states") of the backup \(damagedStates == 1 ? "is damaged and does" : "are damaged and do") not open.") } else if let t = tests.first, t.kind == .sample, !t.others.isEmpty { bad(t.others.joined(separator: " ")) }
+        if !others.isEmpty { bad(others.joined(separator: " ")) }
+        if readsAll, let t = tests.first(where: { !$0.different.isEmpty }) { bad("\(t.different.count) \(t.different.count == 1 ? "file is" : "files are") not the same in the backup as on this Mac. The next backup reads every file again.") }
         if !lost.isEmpty { bad("\(lost.count) \(lost.count == 1 ? "state is" : "states are") gone from the backup, and this app did not delete \(lost.count == 1 ? "it" : "them").") }
-        if let last = lastState { let d = now.timeIntervalSince(last) / 86_400; if d > Double(oldDays) { bad("The last backup is \(Int(d)) days old.") } } else if !folders.isEmpty { bad("There is no backup yet.") }
+        if let last = lastState, Self.isAhead(last, now) { bad("The last backup has a date in the future: \(last.formatted(date: .abbreviated, time: .shortened)). The clock of this Mac is wrong, or was.") } else if let last = lastState { let d = now.timeIntervalSince(last) / 86_400; if d > Double(oldDays) { bad("The last backup is \(Int(d)) days old.") } } else if !folders.isEmpty { bad("There is no backup yet.") }
         if let lastTrouble { bad("The last try failed: \(lastTrouble)") }
         if let testTrouble { bad("The last test could not be made: \(testTrouble)") }
         if !isThere { w.append(Warning(text: "The place of the backup is not connected.", isBad: lastState.map { now.timeIntervalSince($0) > Double(oldDays) * 86_400 } ?? true)) }
         if let free, let total, lastTrouble != Trouble.full.errorDescription, free < min(10_000_000_000, total / 20) { bad("The disk of the backup is nearly full: \(free.formatted(.byteCount(style: .file))) left.") }
         if noteCount > 0 { w.append(Warning(text: "\(noteCount.formatted()) \(noteCount == 1 ? "thing was" : "things were") not saved, or not well. \(noteCount == 1 ? "It is" : "They are") named below.", isBad: true)) }
+        if spots > 0, affectedCount == 0 { w.append(Warning(text: "\(spots.formatted()) damaged \(spots == 1 ? "place was" : "places were") found in the backup. No file is lost by that, but the disk may be failing: make a second backup on another one.", isBad: false)) }
+        if let t = tests.first, t.kind == .sample, t.isGood, !t.isStopped, t.files == 0, t.tooLarge > 0 { w.append(Warning(text: "The last sample read no file back, because they are too large for it. “Test Everything” reads them.", isBad: false)) }
         if let thinTrouble { w.append(Warning(text: thinTrouble, isBad: false)) }
         return w
     }
@@ -167,14 +175,19 @@ public struct Work: Sendable {
         return try { switch s { case .password(let w): try Repository.open(place, password: w); case .code(let c): try Repository.open(place, code: c) } }().keys
     }
 
-    private func lookedAt(_ r: Repository, _ p: inout Plan) {
+    private func lookedAt(_ r: Repository, _ p: inout Plan) throws {
         let there = Set(r.states.map(\.name)).union(r.badStates)
+        // What was missing may be back
+        p.lost.removeAll { d in r.states.contains { $0.started == d } }
+        p.spots = max(p.spots, r.badPacks.count)
+        if r.hasLosses { try countDamage(r, &p) }
         for k in p.states where !there.contains(k.name) && !p.lost.contains(k.date) { p.lost.append(k.date) }
         remember(r, &p)
     }
     private func remember(_ r: Repository, _ p: inout Plan) {
         let old = p.states
         p.states = r.states.map { .init(name: $0.name, date: $0.started) } + r.badStates.compactMap { n in old.first { $0.name == n } }
+        p.damagedStates = r.badStates.count
         (p.size, p.free, p.total) = (r.size, r.place.free, r.place.total)
         p.spot.path = r.place.path
     }
@@ -194,7 +207,7 @@ public struct Work: Sendable {
         p.lastTry = now
         do {
             let r = try open(p, keys)
-            lookedAt(r, &p)
+            try lookedAt(r, &p)
             let lock = try Lock(r.place, owner: owner)
             defer { lock.release(); try? r.saveCache() }
             let b = try Backup.run(r, folders: p.folders, leaveOut: p.leaveOut, thorough: thorough || p.readsAll, lock: lock, watch: watch)
@@ -203,6 +216,8 @@ public struct Work: Sendable {
             (p.notes, p.noteCount) = (Array(b.state.notes.prefix(2_000)), Int(b.state.noteCount))
             if thorough || p.readsAll { p.readsAll = false }
             remember(r, &p)
+            // The keys were mended at the start
+            p.others = []
             // From here on the backup is made; what follows can fail without making it undone
             do {
                 if p.testsAfter { let t = try Check.sample(r, after: b, watch: watch); add(t, &p); if !t.isGood || p.affectedCount > 0 { try countDamage(r, &p) } } else if p.affectedCount > 0 { try countDamage(r, &p) }
@@ -217,13 +232,13 @@ public struct Work: Sendable {
     }
     private func thin(_ r: Repository, _ lock: Lock, _ p: inout Plan, _ now: Date, _ watch: Watch) throws {
         defer { remember(r, &p) }
-        let t = try Thinning.run(r, p.rule, lock: lock, now: now, known: Dictionary(p.states.map { ($0.name, $0.date) }, uniquingKeysWith: { a, _ in a }), watch: watch)
+        let t = try Thinning.run(r, p.rule, lock: lock, now: now, known: Dictionary(p.states.map { ($0.name, $0.date) }, uniquingKeysWith: { a, _ in a }), mayFree: p.lost.isEmpty, watch: watch)
         (p.lastThin, p.thinTrouble) = (now, t.trouble)
         if t.states > 0, p.affectedCount > 0 { try countDamage(r, &p) }
     }
     public func thin(_ p: inout Plan, _ keys: Keys, now: Date = .now, watch: Watch = Watch()) throws {
         let r = try open(p, keys)
-        lookedAt(r, &p)
+        try lookedAt(r, &p)
         let lock = try Lock(r.place, owner: owner)
         defer { lock.release(); try? r.saveCache() }
         try thin(r, lock, &p, now, watch)
@@ -239,10 +254,15 @@ public struct Work: Sendable {
     }
     private func reallyTest(_ p: inout Plan, _ keys: Keys, _ everything: Bool, _ watch: Watch) throws {
         let r = try open(p, keys)
-        lookedAt(r, &p)
+        try lookedAt(r, &p)
         defer { try? r.saveCache() }
         let t = everything ? try Check.everything(r, watch: watch) : try Check.sample(r, watch: watch)
         add(t, &p)
+        remember(r, &p)
+        if everything {
+            p.spots = t.isStopped ? max(p.spots, t.spots) : t.spots
+            if !t.isStopped { p.others = t.keyFiles }
+        }
         if everything, !t.isStopped { (p.affected, p.affectedCount) = (t.affected, t.affectedCount) } else if !t.isGood || p.affectedCount > 0 { try countDamage(r, &p) }
     }
 }

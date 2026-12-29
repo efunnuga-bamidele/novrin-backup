@@ -157,6 +157,94 @@ import Testing
         for t in ["nearly full", "3 files cannot be brought back", "2 things were not saved", "1 state is gone", "failed: x"] { #expect(texts().contains(t)) }
     }
 
+    @Test func aWrongClock() {
+        var p = Plan(folders: ["/a"], spot: Spot(path: "/nowhere"), repository: Data())
+        let now = Date.now
+        (p.when, p.lastState) = (.hourly, now + 4 * 365 * 86_400)
+        #expect(p.isDue(now) && p.warnings(isThere: true, now: now).contains { $0.isBad && $0.text.contains("in the future") })
+        p.lastState = now + 60
+        #expect(!p.isDue(now) && p.warnings(isThere: true, now: now).isEmpty)
+        (p.lastState, p.made) = (now, now + 4 * 365 * 86_400)
+        #expect(p.isTestDue(now))
+    }
+
+    /// A state that was moved away by mistake comes back whole.
+    @Test func whatAMissingStateNeedsStays() throws {
+        let b = try Box(), r = try b.make(), w = Work(owner: "me", cache: nil)
+        var p = Plan(folders: [b.path("D")], spot: Spot(path: r.place.path), repository: r.id)
+        p.rule = Rule(isOn: false)
+        let keys = try w.unlock(p, .password(word))
+        b.write("D/a", "one"); try w.backUp(&p, keys)
+        b.write("D/a", "two"); b.write("D/b", "new"); try w.backUp(&p, keys)
+        let old = try #require(p.states.min { $0.date < $1.date }), file = r.place.path + "/" + Place.state(old.name)
+        try FileManager.default.moveItem(atPath: file, toPath: b.path("aside"))
+        p.rule = Rule(hours: 0, days: 0, weeks: 0, months: 0)
+        try w.thin(&p, keys)
+        #expect(p.lost.count == 1 && p.thinTrouble?.contains("missing") == true)
+        try FileManager.default.moveItem(atPath: b.path("aside"), toPath: file)
+        p.rule.isOn = false
+        try w.test(&p, keys, everything: true)
+        #expect(p.lost.isEmpty && p.tests[0].isGood && p.states.count == 2)
+        let q = try b.open(r)
+        #expect(try b.bring(q, q.states[1], to: "x").isWhole)
+        #expect(b.read("x/D/a") == Data("one".utf8))
+        // Known about: then the space is freed
+        try FileManager.default.removeItem(atPath: file)
+        try w.test(&p, keys, everything: false)
+        #expect(p.lost.count == 1)
+        p.lost = []; p.rule.isOn = true
+        try w.thin(&p, keys)
+        #expect(p.thinTrouble == nil)
+        #expect(try Check.everything(try b.open(r)).isGood)
+    }
+
+    /// Damage stays named until it is over, however many good samples come after it.
+    @Test func damageStaysNamed() throws {
+        let b = try Box(), r = try b.make(), w = Work(owner: "me", cache: URL(fileURLWithPath: b.path("cache")))
+        var p = Plan(folders: [b.path("D")], spot: Spot(path: r.place.path), repository: r.id)
+        p.rule.isOn = false
+        let keys = try w.unlock(p, .password(word))
+        func bad() -> String { p.warnings(isThere: true).map(\.text).joined(separator: "\n") }
+        b.write("D/a", "one"); try w.backUp(&p, keys)
+        #expect(bad().isEmpty)
+        // A state: noticed by the next backup, without a full test, and still named after the one after that
+        DamageTests.flip(r.place.path + "/" + Place.state(p.states[0].name), 60)
+        for _ in 0..<2 { b.write("D/a", "\(UUID())"); try w.backUp(&p, keys); #expect(p.tests[0].isGood && bad().contains("1 state of the backup is damaged"), "\(bad())") }
+        // A pack that is gone
+        let pack = try #require(try b.open(r).packs.first { $0.value.kind == 1 }?.key), file = r.place.path + "/" + Place.pack(pack), was = p.affectedCount
+        try FileManager.default.moveItem(atPath: file, toPath: b.path("aside"))
+        b.write("D/a", "\(UUID())"); try w.backUp(&p, keys)
+        #expect(was == 0 && p.affectedCount == 1 && bad().contains("1 file cannot"))
+        try FileManager.default.moveItem(atPath: b.path("aside"), toPath: file)
+        try w.test(&p, keys, everything: true)
+        #expect(p.affectedCount == 0 && p.damagedStates == 1)
+        // The keys, until a backup has mended them
+        DamageTests.flip(r.place.path + "/keys-copy", 30)
+        try w.test(&p, keys, everything: true); try w.test(&p, keys, everything: false)
+        #expect(bad().contains("keys-copy"))
+        try w.backUp(&p, keys)
+        #expect(!bad().contains("keys-copy"))
+    }
+
+    /// Three copies of a block, one of them rotten without anybody knowing: a good one stays.
+    @Test func surplusPacksDoNotVouchForEachOther() throws {
+        let b = try Box()
+        var d = Dice(21)
+        let data = d.data(200_000)
+        b.write("D/a", data)
+        let r = try b.make(), s = try b.save(r, [b.path("D")]).state
+        let id = try #require(try r.listing(s.folders[0].entry).first).content[0]
+        // The first copy is in the largest pack, which is the one kept
+        for n in 0..<3 { if n == 0 { try r.putAgain(d.data(100_000), r.keys.id(of: d.data(1)), .contents) }; try r.putAgain(data, id, .contents); try r.flush() }
+        let home = try #require(r.packs.filter { $0.value.items.contains { $0.id == id } }.max { $0.value.size < $1.value.size }?.key), at = r.packs[home]!.items.firstIndex { $0.id == id }!
+        #expect(r.packs.values.filter { $0.items.contains { $0.id == id } }.count == 4)
+        DamageTests.flip(r.place.path + "/" + Place.pack(home), at == 0 ? 1_000 : 150_000)
+        let q = try b.open(r), l = try Lock(q.place, owner: "me")
+        _ = try Thinning.run(q, Rule(hours: 0, days: 0, weeks: 0, months: 0), lock: l)
+        #expect(try b.bring(try b.open(r), s, to: "x").isWhole)
+        #expect(b.read("x/D/a") == data)
+    }
+
     /// The whole work as the app does it.
     @Test func theWorkForAPlan() throws {
         let b = try Box(), r = try b.make(), w = Work(owner: "me", cache: URL(fileURLWithPath: b.path("cache")))

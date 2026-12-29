@@ -132,6 +132,7 @@ struct OpenSheet: View {
             HStack { Text(verbatim: place.map(brief) ?? "No folder picked").font(.system(size: 13.5)).lineLimit(1).truncationMode(.middle); Spacer(); Button("Pick the Folder…") { if let u = model.outside.pickFolders("Pick the folder of the backup.", "Pick", false).first { place = u.path } }.modifier(PaneButton()) }
             SecretEntry(word: $word, isCode: $isCode)
             if !isCode { Toggle("Keep the password in this Mac’s Keychain", isOn: $remember).toggleStyle(.checkbox) }
+            Note("Old states stay until you switch on “Thin out old states” under Settings.")
             if let trouble { Hint(text: trouble) }
             SheetButtons(main: "Open", isReady: place != nil && !word.isEmpty, isBusy: model.isBusy) { model.sheet = nil } go: {
                 guard let place else { return }
@@ -179,13 +180,13 @@ struct CodeSheet: View {
                 Text(verbatim: code).font(.system(size: 17, weight: .medium, design: .monospaced)).textSelection(.enabled).padding(12).frame(maxWidth: .infinity, alignment: .leading).background(skin.faint, in: .rect(cornerRadius: 8))
                 Hint(text: "Whoever has this code can open the backup. The app shows it only now and does not keep it.")
                 HStack {
-                    Button("Print…") { if let page { RecoverySheet.print(page); isKept = true } }.modifier(PaneButton())
+                    Button("Print…") { if let page { if RecoverySheet.print(page) { isKept = true } } }.modifier(PaneButton())
                     Button("Save as PDF…") { if let page, let u = model.outside.pickFile("Recovery sheet.pdf") { do { try RecoverySheet.save(page, to: u); isKept = true } catch { trouble = error.localizedDescription } } }.modifier(PaneButton())
                     Spacer()
                 }
                 Toggle("I have printed, saved or written down the code", isOn: $isKept).toggleStyle(.checkbox)
             } else {
-                Note("A page with a code that opens the backup when the password is forgotten. Print it and keep it in a safe place, not beside the disk. An older sheet of this backup stops working.")
+                Note("A page with a code that opens the backup when the password is forgotten. Print it and keep it in a safe place, not beside the disk. An older sheet of this backup stops working when you press “Done”.")
             }
             if let trouble { Hint(text: trouble) }
             HStack(spacing: 10) {
@@ -194,7 +195,7 @@ struct CodeSheet: View {
                 if code == nil {
                     Button("Not Now", action: close).modifier(PaneButton()).keyboardShortcut(.cancelAction).disabled(model.isBusy)
                     Button("Make the Sheet") { Task { switch await model.makeCode(id) { case .success(let c): (code, trouble) = (c, nil); case .failure(let e): trouble = e.localizedDescription } } }.buttonStyle(MainButton()).keyboardShortcut(.defaultAction).disabled(model.isBusy)
-                } else { Button("Done", action: close).buttonStyle(MainButton()).keyboardShortcut(.defaultAction).disabled(!isKept) }
+                } else { Button("Done") { Task { if let code { await model.confirmCode(id, code) }; close() } }.buttonStyle(MainButton()).keyboardShortcut(.defaultAction).disabled(!isKept || model.isBusy) }
             }
         }
         .interactiveDismissDisabled(code != nil && !isKept)

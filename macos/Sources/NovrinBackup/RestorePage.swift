@@ -123,7 +123,7 @@ private struct Row: View {
                     }
                     .layoutPriority(1)
                     Spacer(minLength: 8)
-                    if step.entry.kind == .file { Text(verbatim: step.entry.size.size).font(.system(size: 12).monospacedDigit()).foregroundStyle(skin.soft) }
+                    if step.entry.kind == .file { Text(verbatim: step.entry.size.size).font(.system(size: 12).monospacedDigit()).foregroundStyle(skin.soft).fixedSize() }
                     Text(verbatim: step.entry.changed.date.formatted(date: .abbreviated, time: .omitted)).font(.system(size: 12).monospacedDigit()).foregroundStyle(skin.soft).frame(width: 96, alignment: .trailing)
                     Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(skin.soft).opacity(step.entry.kind == .folder && browser.hits == nil ? 1 : 0).accessibilityHidden(true)
                 }

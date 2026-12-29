@@ -82,10 +82,10 @@ private struct PlanPane: View {
                 .padding(.vertical, 2)
             }
             ForEach(warnings) { w in Hint(text: w.text, isBad: w.isBad) }
-            if !plan.lost.isEmpty { Button("I Know About the Missing States") { model.change(plan.id) { $0.lost = [] } }.modifier(PaneButton()).disabled(job != nil) }
+            if !plan.lost.isEmpty { Button("I Know About the Missing States") { model.change(plan.id) { ($0.lost, $0.thinTrouble, $0.lastThin) = ([], nil, nil) } }.modifier(PaneButton()).disabled(job != nil) }
             if let t = plan.tests.first {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Image(systemName: t.isGood ? "checkmark.seal" : "exclamationmark.triangle.fill").foregroundStyle(t.isGood ? skin.good : skin.alarm).accessibilityHidden(true)
+                    Image(systemName: t.saysLittle ? "circle.dashed" : t.isGood ? "checkmark.seal" : "exclamationmark.triangle.fill").foregroundStyle(t.isGood ? skin.good : skin.alarm).accessibilityHidden(true)
                     Note("Last test, \(t.date.words): \(t.words)")
                 }
             }

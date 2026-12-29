@@ -30,6 +30,27 @@ import Testing
         #expect(b.read("to/a.txt") == Data("saved".utf8) && b.read("trash/a.txt") == Data("mine".utf8) && names().contains("s (restored)") && b.read("to/s/x") == Data("mine".utf8))
         #expect(!names().contains { $0.hasPrefix(".novrin") })
     }
+    /// Between the choice to replace and the end of the reading another file came: it is not the one the user gave up.
+    @Test func whatCameMeanwhileIsNotReplaced() throws {
+        let b = try Box(), r = try b.make()
+        b.write("D/a", Data(repeating: 7, count: 3 << 20))
+        let s = try b.save(r, [b.path("D")]).state, items = try Browse.list(r, s.folders[0].entry).map { Restore.Item($0, path: $0.title) }
+        b.write("to/a", "old")
+        final class Count: @unchecked Sendable { var n = 0 }
+        let c = Count(), to = b.path("to/a")
+        let back = try Restore.run(r, items, to: b.path("to"), clash: .replace, discard: { _ in Issue.record("no") }, watch: Watch(isStopped: { c.n += 1; if c.n == 3 { try! FileManager.default.removeItem(atPath: to); try! Data("came meanwhile".utf8).write(to: URL(fileURLWithPath: to)) }; return false }))
+        #expect(back.isWhole && b.read("to/a") == Data("came meanwhile".utf8) && b.read("to/a (restored)")?.count == 3 << 20)
+    }
+    @Test func largeAttributesOfLinks() throws {
+        let b = try Box(), r = try b.make()
+        b.folder("D")
+        try FileManager.default.createSymbolicLink(atPath: b.path("D/l"), withDestinationPath: "nowhere")
+        let v = Data(repeating: 9, count: 20_000)
+        #expect(v.withUnsafeBytes { setxattr(b.path("D/l"), "org.novrin.test", $0.baseAddress, v.count, 0, XATTR_NOFOLLOW) } == 0)
+        let s = try b.save(r, [b.path("D")]).state
+        #expect(try b.bring(r, s, to: "x").partlyCount == 0)
+        #expect(describe(b.path("x/D")) == describe(b.path("D")))
+    }
     @Test func neverIntoTheBackup() throws {
         let b = try Box(), r = try b.make()
         b.write("D/a", "a")

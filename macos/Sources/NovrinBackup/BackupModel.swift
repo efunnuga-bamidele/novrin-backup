@@ -34,20 +34,24 @@ final class Gate: @unchecked Sendable {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var looking: Set<UUID> = []
     @ObservationIgnored private var again: Set<UUID> = []
+    /// Their disk came while the backup was locked, a sheet was open or something else ran.
+    @ObservationIgnored private var waiting: Set<UUID> = []
+    /// The app is about to quit; nothing new starts.
+    @ObservationIgnored private var isEnding = false
     /// Fewer in trials, where nothing is worth protecting.
     @ObservationIgnored var rounds: UInt32?
     var section = Section.backup
     var isLight = false
     var problem: String?
     var messages: [String] = []
-    var sheet: Sheet?
+    var sheet: Sheet? { didSet { startWaiting() } }
     private(set) var plans: [Plan] = []
     /// The backup that Restore, Tests and Settings are about.
     var current: UUID? { didSet { if current != oldValue { browser.reset(); browser.changed() } } }
     private(set) var keys: [UUID: Keys] = [:]
     private(set) var jobs: [UUID: Job] = [:]
     private(set) var there: [UUID: Bool] = [:]
-    private(set) var isBusy = false
+    private(set) var isBusy = false { didSet { startWaiting() } }
     @ObservationIgnored private(set) lazy var browser = Browser(self)
 
     init(folder: AppFolder, outside: Outside) { (self.folder, self.outside) = (folder, outside) }
@@ -119,8 +123,18 @@ final class Gate: @unchecked Sendable {
                     now = (try? await apart { _ = try p.spot.open(p.repository) }) != nil
                 } while again.contains(p.id)
                 (there[p.id], looking) = (now, looking.subtracting([p.id]))
-                if now, isStart || !was, timer != nil, let p = plan(p.id), p.wantsOnConnect() { startByItself(.backup, p.id) }
+                if now, isStart || !was, timer != nil { waiting.insert(p.id) }
+                if !now { waiting.remove(p.id) }
+                startWaiting()
             }
+        }
+    }
+    /// What waited for its disk starts as soon as nothing is in the way.
+    private func startWaiting() {
+        guard sheet == nil, !isBusy, !waiting.isEmpty else { return }
+        for id in waiting {
+            guard let p = plan(id), p.wantsOnConnect() else { waiting.remove(id); continue }
+            if isOpen(p), jobs[id] == nil { waiting.remove(id); startByItself(.backup, id) }
         }
     }
     func tick(_ now: Date = .now) {
@@ -151,7 +165,7 @@ final class Gate: @unchecked Sendable {
     // MARK: Work
 
     func run(_ kind: Job.Kind, _ id: UUID, thorough: Bool = false, byItself: Bool = false) {
-        guard jobs[id] == nil, let p = plan(id) else { return }
+        guard jobs[id] == nil, !isEnding, let p = plan(id) else { return }
         guard let k = keys[id] else { if !byItself { sheet = .unlock(id) }; return }
         guard kind != .backup || !p.folders.isEmpty else { return say("Pick a folder for this backup first.") }
         let job = Job(kind: kind), stop = job.stop, gate = gate(id), w = work(p)
@@ -182,6 +196,7 @@ final class Gate: @unchecked Sendable {
             } else { there[id] = true }
             if current == id { browser.changed() }
             badge()
+            startWaiting()
         }
     }
     #if DEBUG
@@ -191,6 +206,7 @@ final class Gate: @unchecked Sendable {
     var isWorking: Bool { !jobs.isEmpty || browser.isRestoring || isBusy }
     /// Stops everything and comes back when it has stopped.
     func finish() async {
+        isEnding = true
         for id in jobs.keys { stop(id) }
         browser.stop.pull()
         while isWorking { try? await Task.sleep(for: .milliseconds(50)) }
@@ -260,6 +276,8 @@ final class Gate: @unchecked Sendable {
             if let old = plans.first(where: { $0.repository == id }) { keys[old.id] = k; current = old.id; return "This backup is in the list already." }
             var p = Plan(folders: [], spot: Spot(path: real), repository: id)
             p.when = .byHand
+            // How it was thinned is not known here, and what is deleted does not come back
+            p.rule.isOn = false
             p.lastState = found.first?.started
             (p.lastFiles, p.lastBytes) = (found.first?.files ?? 0, found.first?.bytes ?? 0)
             p.states = found.map { .init(name: $0.name, date: $0.started) }
@@ -290,8 +308,6 @@ final class Gate: @unchecked Sendable {
             if remember, case .password(let word) = s { self.remember(id, word) }
             if current == id { browser.changed() }
             badge()
-            // What waited for the password
-            if timer != nil, let p = plan(id), p.wantsOnConnect() { startByItself(.backup, id) }
             return nil
         } catch {
             if isQuiet, error as? Trouble == .wrongPassword { say("The password in the Keychain does not open “\(p.name)” any more. Type it again.") }
@@ -317,13 +333,23 @@ final class Gate: @unchecked Sendable {
         let r = rounds, owner = saved.owner
         do { return .success(try await apart { let x = try open(), l = try Lock(x.place, owner: owner); defer { l.release() }; return try x.makeCode(rounds: r) }) } catch { return .failure(error) }
     }
+    /// The user has the new sheet: the older one stops working.
+    func confirmCode(_ id: UUID, _ code: String) async {
+        guard let p = plan(id), let open = opener(p) else { return }
+        isBusy = true
+        defer { isBusy = false }
+        let owner = saved.owner
+        do { try await apart { let x = try open(), l = try Lock(x.place, owner: owner); defer { l.release() }; try x.confirm(code: code) } } catch { say("The new recovery sheet works. An older one could not be made useless and may still open the backup: \(error.localizedDescription)") }
+    }
     func changePassword(_ id: UUID, from old: Repository.Secret, to new: String) async -> String? {
         guard let p = plan(id) else { return nil }
         isBusy = true
         defer { isBusy = false }
         let r = rounds, owner = saved.owner, w = work(p)
         do {
-            keys[id] = try await apart { let k = try w.unlock(p, old), x = try w.open(p, k), l = try Lock(x.place, owner: owner); defer { l.release() }; try x.change(from: old, to: new, rounds: r); return k }
+            let (key, isOldGone) = try await apart { let k = try w.unlock(p, old), x = try w.open(p, k), l = try Lock(x.place, owner: owner); defer { l.release() }; return (k, try x.change(from: old, to: new, rounds: r)) }
+            keys[id] = key
+            if !isOldGone { say("The new password works, but the old one could not be taken away and may still open the backup. Change the password once more.") }
             if p.remembers { remember(id, new) }
             return nil
         } catch { return error.localizedDescription }

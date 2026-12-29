@@ -52,7 +52,7 @@ public final class Repository {
         try place.write(Data(readMe.utf8), to: "READ ME.txt")
         let main = SymmetricKey(size: .bits256)
         var k = KeyFile()
-        try k.set(.password, password, main: main, rounds: rounds ?? KeyFile.rounds)
+        try k.add(.password, password, main: main, rounds: rounds ?? KeyFile.rounds)
         try place.write(k.data, to: "keys-copy")
         try place.write(k.data, to: "keys")
         // What is on the disk must open with what was typed, before anything relies on it
@@ -110,18 +110,26 @@ public final class Repository {
     }
 
     public enum Secret: Sendable { case password(String), code(String) }
-    /// Another password. The main key stays, so nothing has to be written anew.
-    public func change(from old: Secret, to new: String, rounds: UInt32? = nil) throws {
-        try setSlot(.password, new, old, rounds)
+    /// Another password. The main key stays, so nothing has to be written anew. When this throws, the old password still works.
+    /// False when the new one works but the old one could not be taken away.
+    @discardableResult public func change(from old: Secret, to new: String, rounds: UInt32? = nil) throws -> Bool {
+        let s = try addSlot(.password, new, old, rounds)
+        do { try keep(s); return true } catch { return false }
     }
-    /// A new code for the recovery sheet. The one before no longer opens this backup.
+    /// A new code for the recovery sheet. The one before opens the backup too until `confirm(code:)`: whatever happens before
+    /// the user has the new sheet, the old one still works.
     public func makeCode(rounds: UInt32? = nil) throws -> String {
         let c = RecoveryCode.make()
-        try setSlot(.recovery, c, nil, rounds)
+        _ = try addSlot(.recovery, c, nil, rounds)
         return RecoveryCode.print(c)
     }
+    /// The user has kept this code. All others stop working.
+    public func confirm(code: String) throws {
+        guard let c = RecoveryCode.read(code), let s = try Self.keyFiles(place)[0].find(.recovery, c)?.slot else { throw Trouble.wrongCode }
+        try keep(s)
+    }
     public func hasCode() throws -> Bool { try Self.keyFiles(place)[0].slots.contains { $0.kind == KeyFile.Kind.recovery.rawValue } }
-    private func setSlot(_ kind: KeyFile.Kind, _ secret: String, _ old: Secret?, _ rounds: UInt32?) throws {
+    private func addSlot(_ kind: KeyFile.Kind, _ secret: String, _ old: Secret?, _ rounds: UInt32?) throws -> KeyFile.Slot {
         // After a crash between the two copies either may be the newer one. The first is always written first
         var k = try Self.keyFiles(place)[0]
         switch old {
@@ -129,8 +137,18 @@ public final class Repository {
         case .code(let c): guard let c = RecoveryCode.read(c), try k.open(.recovery, c) != nil else { throw Trouble.wrongCode }
         case nil: break
         }
-        try k.set(kind, secret, main: keys.main, rounds: rounds ?? KeyFile.rounds)
-        guard try k.open(kind, secret).map({ $0 == keys.main }) == true else { throw Trouble.damagedKeys }
+        try k.add(kind, secret, main: keys.main, rounds: rounds ?? KeyFile.rounds)
+        guard let s = k.slots.last, try k.open(kind, secret).map({ $0 == keys.main }) == true else { throw Trouble.damagedKeys }
+        try write(k)
+        return s
+    }
+    private func keep(_ s: KeyFile.Slot) throws {
+        var k = try Self.keyFiles(place)[0]
+        guard k.slots.contains(s) else { throw Trouble.damagedKeys }
+        k.keep(s)
+        try write(k)
+    }
+    private func write(_ k: KeyFile) throws {
         for n in ["keys", "keys-copy"] {
             try place.write(k.data, to: n)
             guard try place.read(n) == k.data else { throw Trouble.damaged(n) }
@@ -146,6 +164,8 @@ public final class Repository {
 
     // MARK: What is there
 
+    /// Something that was there is gone or damaged since the app last looked, so what files need has to be looked through.
+    private(set) var hasLosses = false
     /// Looks at the target again: which packs and states are there. Reads only directories it does not know yet.
     public func refresh() throws {
         guard place.isThere else { throw Trouble.gone }
@@ -161,6 +181,8 @@ public final class Repository {
                 } catch Trouble.damaged { badPacks.insert(name) } catch Trouble.missing { }
             }
         }
+        // Packs that were known and are gone, or no longer open
+        if !badPacks.isEmpty || packs.keys.contains(where: { now[$0] == nil }) { hasLosses = true }
         packs = now
         open = []
         build()
@@ -222,6 +244,17 @@ public final class Repository {
                 }
             }
         }
+        // Marked as damaged earlier, perhaps because of a bad cable: it may read well now
+        for (name, k) in packs where !k.bad.isEmpty {
+            var at = Pack.head
+            for (n, i) in k.items.enumerated() {
+                if i.id == id, k.bad.contains(Int32(n)), let (file, key) = try? opened(name), let sealed = try? file.read(Int(i.length) + 16, at: at), let plain = key.open(sealed, UInt64(n)), keys.id(of: plain) == id {
+                    packs[name]?.bad.remove(Int32(n))
+                    return plain
+                }
+                at += Int64(i.length) + 16
+            }
+        }
         // Meanwhile it may have been written into another pack. Not looked up for each of many missing blocks
         if case .damaged = damage {} else if again, pending.isEmpty, Date.now.timeIntervalSince(looked) > 5 { try refresh(); if index[id] != nil { return try read(id, again: false) } }
         throw damage ?? Trouble.missing("a block of \(id.data.hex.prefix(12))")
@@ -272,11 +305,11 @@ public final class Repository {
         pending.insert(id)
         if out.isFull(packSize) { try finish(kind.rawValue) }
     }
-    /// Whether the block can be read from a pack other than this one.
-    func isWhole(_ id: BlockID, besides name: String) throws -> Bool {
+    /// Whether the block can be read from a pack other than these.
+    func isWhole(_ id: BlockID, besides names: Set<String>) throws -> Bool {
         for s in [index[id]].compactMap(\.self) + (more[id] ?? []) {
             let x = spots[Int(s)], pack = packNames[Int(x.pack)]
-            if pack == name { continue }
+            if names.contains(pack) { continue }
             do {
                 let (file, key) = try opened(pack)
                 if let plain = key.open(try file.read(Int(x.length) + 16, at: Int64(x.offset)), UInt64(x.n)), keys.id(of: plain) == id { return true }
@@ -327,7 +360,10 @@ public final class Repository {
         for f in try place.list("states") where f.hasSuffix(".part") && Place.isOurs("states/\(f)") { try place.remove("states/\(f)") }
         for sub in try place.list("packs") where sub.count == 2 { for f in try place.list("packs/\(sub)") where f.hasSuffix(".part") && Place.isOurs("packs/\(sub)/\(f)") { try place.remove("packs/\(sub)/\(f)") } }
     }
-    func markBad(_ pack: String, _ n: Int32) { packs[pack]?.bad.insert(n) }
+    /// What reading the whole pack has shown; marks from before that were not confirmed go.
+    func mark(_ pack: String, bad: [Int32]) { packs[pack]?.bad = Set(bad) }
+    /// Damaged blocks and packs, needed or not.
+    var spotsBad: Int { packs.values.reduce(badPacks.count) { $0 + $1.bad.count } }
     func markBad(wholePack name: String) { packs[name] = nil; badPacks.insert(name) }
     /// Takes note of blocks that were found damaged, so that they count as missing.
     func settle() { build(); listings = [:]; listingCount = 0 }

@@ -17,7 +17,7 @@ struct TestsPage: View {
                 }
                 if p.affectedCount > 0 {
                     Pane(title: "Cannot be brought back whole (\(p.affectedCount.formatted()))") {
-                        Note("Files that are still on this Mac are saved again by the next backup. Older states of them stay damaged. Damage often means that the disk is failing: make a second backup on another one.")
+                        Note("Files that are still on this Mac are saved again by the next backup. Older versions of them may stay damaged. Damage often means that the disk is failing: make a second backup on another one.")
                         LazyVStack(alignment: .leading, spacing: 5) {
                             ForEach(p.affected.prefix(300)) { a in VStack(alignment: .leading, spacing: 1) { Text(verbatim: brief(a.path)).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true); Note("In \(a.states.count == 1 ? "the state of \(a.states[0].words)" : "\(a.states.count) states, the newest of \((a.states.max() ?? .now).words)")") } }
                             if p.affectedCount > min(300, p.affected.count) { Note("and \((p.affectedCount - min(300, p.affected.count)).formatted()) more") }
@@ -28,7 +28,7 @@ struct TestsPage: View {
                     if p.tests.isEmpty { Note("Nothing was tested yet.") } else if p.lastFull == nil { Hint(text: "Everything was never tested yet, only samples.", isBad: false) }
                     ForEach(Array(p.tests.prefix(30).enumerated()), id: \.offset) { _, t in
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Image(systemName: t.isGood ? (t.isStopped ? "circle.dashed" : "checkmark.seal") : "exclamationmark.triangle.fill").foregroundStyle(t.isGood ? skin.good : skin.alarm).accessibilityLabel(t.isGood ? "No damage found" : "Damage found")
+                            Image(systemName: t.isGood ? (t.saysLittle ? "circle.dashed" : "checkmark.seal") : "exclamationmark.triangle.fill").foregroundStyle(t.isGood ? skin.good : skin.alarm).accessibilityLabel(t.saysLittle ? "Little or nothing was read" : t.isGood ? "No damage found" : "Damage found")
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(verbatim: "\(t.kind == .sample ? "Sample" : "Everything"), \(t.date.words)").font(.system(size: 13.5, weight: .medium))
                                 Note(t.words)

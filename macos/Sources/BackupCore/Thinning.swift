@@ -46,8 +46,9 @@ public enum Thinning {
     }
 
     /// Deletes the states the rule does not keep, then the packs that no state needs any more.
+    /// `mayFree`: false while states are missing that the app did not delete. They may come back, so what only they need stays.
     /// `known`: dates of states whose file is damaged, as the app remembers them.
-    public static func run(_ repo: Repository, _ rule: Rule, lock: Lock, now: Date = .now, known: [String: Date] = [:], watch: Watch = Watch()) throws -> Result {
+    public static func run(_ repo: Repository, _ rule: Rule, lock: Lock, now: Date = .now, known: [String: Date] = [:], mayFree: Bool = true, watch: Watch = Watch()) throws -> Result {
         var r = Result()
         try lock.confirm()
         try repo.refresh()
@@ -68,6 +69,8 @@ public enum Thinning {
         try repo.place.flushFolder("states")
         guard repo.badStates.isEmpty else { r.trouble = "A state is damaged, so it is not known what it needs. No space was freed."; return r }
 
+        guard mayFree else { r.trouble = "States are missing that this app did not delete. What they need is kept, and no space is freed, until you say that you know about them."; return r }
+
         // Every block that any state needs, read anew from the target
         let needed: Set<BlockID>
         do { needed = try needs(repo, watch: watch) } catch let e as Trouble {
@@ -86,7 +89,10 @@ public enum Thinning {
         }
         // `home` counted blocks of damaged packs too; a pack that only repeats those is deleted, since the block there is whole as far as is known.
         // To be sure it is read before its twin goes.
-        gone = try gone.filter { try holds(repo, $0, needed, watch) }
+        // Packs that go cannot vouch for each other
+        var going: Set<String> = []
+        for name in gone where try holds(repo, name, going, needed, watch) { going.insert(name) }
+        gone = gone.filter(going.contains)
 
         // Needed blocks of packs that are mostly empty move into new packs
         var moved: [String] = []
@@ -119,11 +125,11 @@ public enum Thinning {
         return r
     }
 
-    /// Whether every needed block of this pack is also whole in another one.
-    private static func holds(_ repo: Repository, _ name: String, _ needed: Set<BlockID>, _ watch: Watch) throws -> Bool {
+    /// Whether every needed block of this pack is also whole in another one that stays.
+    private static func holds(_ repo: Repository, _ name: String, _ going: Set<String>, _ needed: Set<BlockID>, _ watch: Watch) throws -> Bool {
         for i in repo.packs[name]!.items where needed.contains(i.id) {
             try watch.check()
-            guard try repo.isWhole(i.id, besides: name) else { return false }
+            guard try repo.isWhole(i.id, besides: going.union([name])) else { return false }
         }
         return true
     }

@@ -79,9 +79,26 @@ import Testing
         try FileManager.default.removeItem(atPath: r.place.path + "/" + Place.pack(listings))
         #expect(try Check.everything(try b.open(r)).affected.map(\.path) == [b.path("D")])
         #expect(try b.bring(try b.open(r), r.states[0], to: "x").failedCount == 1)
-        // And all of it is made good again
+        // The next backup is whole again, and with it the content of the old state. The old listing is only there again if it comes out
+        // the same to the last byte; more than two seconds later it does not, because the files no longer count as just changed
+        Thread.sleep(forTimeInterval: 3)
         try b.save(try b.open(r), [b.path("D")])
-        #expect(try Check.everything(try b.open(r)).isGood)
+        let q = try b.open(r), t = try Check.everything(q)
+        #expect(t.affected.map(\.path) == [b.path("D")] && t.affected[0].states == [q.states[1].started], "\(t)")
+        #expect(try b.bring(q, q.states[0], to: "new").isWhole && b.read("new/D/sub/b") == Data("bbb".utf8))
+        #expect(try b.bring(q, q.states[1], to: "old").failedCount == 1)
+    }
+    /// Content that is lost but still on the Mac comes back for the old states too, however much later.
+    @Test func lostContentIsMadeGood() throws {
+        let b = try Box(), r = try b.make()
+        b.write("D/a", "aaa"); b.write("D/sub/b", "bbb")
+        try b.save(r, [b.path("D")])
+        try FileManager.default.removeItem(atPath: r.place.path + "/" + Place.pack(try #require(r.packs.first { $0.value.kind == 1 }?.key)))
+        Thread.sleep(forTimeInterval: 3)
+        try b.save(try b.open(r), [b.path("D")])
+        let q = try b.open(r), t = try Check.everything(q)
+        #expect(t.isGood, "\(t)")
+        for s in q.states { #expect(try b.bring(q, s, to: s.name).isWhole) }
     }
 
     @Test func theSampleFindsDamageAndDifferences() throws {
@@ -123,6 +140,7 @@ import Testing
         #expect(throws: Trouble.wrongPassword) { try open("Grüße 日本 🗝") }
         #expect(throws: Trouble.wrongPassword) { try r.change(from: .password("not it"), to: "x", rounds: few) }
         let two = try r.makeCode(rounds: few)
+        try r.confirm(code: two)
         #expect(throws: Trouble.wrongCode) { try byCode(code) }
         let q = try byCode(two)
         try q.refresh()
@@ -130,20 +148,95 @@ import Testing
         try open("a new password").refresh()
     }
 
+    /// Wherever it breaks off, and after the next backup has mended the copies: what the user was told is what opens the backup.
     @Test func aChangeOfThePasswordCanBreakOff() throws {
         let b = try Box(), r = try b.make()
-        for n in 1...12 {
-            var k = 0
-            r.place.before = { _ in k += 1; if k == n { throw Trouble.gone } }
-            _ = try? r.change(from: .password(word), to: "other", rounds: few)
+        func opens(_ p: String) -> Bool { (try? Repository.open(try Place(r.place.path), password: p)) != nil }
+        var now = word, failed = 0, half = 0
+        for n in 1...24 {
+            var k = 0, isOldGone: Bool?
+            r.place.before = { _ in k += 1; if k >= n { throw Trouble.gone } }
+            isOldGone = try? r.change(from: .password(now), to: "other \(n)", rounds: few)
             r.place.before = nil
-            let opens = [word, "other"].filter { (try? Repository.open(try Place(r.place.path), password: $0)) != nil }
-            #expect(!opens.isEmpty, "at \(n)")
-            try r.mendKeys()
-            let after = [word, "other"].filter { (try? Repository.open(try Place(r.place.path), password: $0)) != nil }
-            #expect(after.count == 1)
-            if after == ["other"] { try r.change(from: .password("other"), to: word, rounds: few) }
+            for turn in 0..<2 {
+                if let isOldGone { #expect(opens("other \(n)"), "at \(n) \(turn)"); if isOldGone { #expect(!opens(now)) } } else { #expect(opens(now), "at \(n) \(turn): it failed, so the old one must work") }
+                try r.mendKeys()
+            }
+            if isOldGone == nil { failed += 1 } else { if isOldGone == false { half += 1 }; now = "other \(n)" }
+            // Nothing is left over once it goes through
+            #expect(try r.change(from: .password(now), to: word, rounds: few))
+            #expect(opens(word) && (now == word || !opens(now)) && !opens("other \(n)"))
+            now = word
         }
+        #expect(failed > 4 && half > 2 && failed + half < 24)
+    }
+    @Test func theOldSheetWorksUntilTheNewOneIsKept() throws {
+        let b = try Box(), r = try b.make(), old = try r.makeCode(rounds: few)
+        try r.confirm(code: old)
+        func opens(_ c: String) -> Bool { (try? Repository.open(try Place(r.place.path), code: c)) != nil }
+        var failed = 0
+        for n in 1...14 {
+            var k = 0
+            r.place.before = { _ in k += 1; if k >= n { throw Trouble.gone } }
+            if (try? r.makeCode(rounds: few)) == nil { failed += 1 }
+            r.place.before = nil
+            #expect(opens(old), "at \(n)")
+            try r.mendKeys()
+            #expect(opens(old), "at \(n), mended")
+        }
+        #expect((5...13).contains(failed))
+        #expect(try KeyFile(try r.place.read("keys")).slots.count <= 10)
+        // Shown, but the app ended before “Done”: both work
+        let new = try r.makeCode(rounds: few)
+        #expect(opens(old) && opens(new))
+        #expect(throws: Trouble.wrongCode) { try r.confirm(code: "ABCD") }
+        for n in 1...6 {
+            var k = 0
+            r.place.before = { _ in k += 1; if k >= n { throw Trouble.gone } }
+            _ = try? r.confirm(code: new)
+            r.place.before = nil
+            #expect(opens(new), "at \(n)")
+        }
+        try r.confirm(code: new)
+        #expect(opens(new) && !opens(old))
+        #expect(try KeyFile(try r.place.read("keys")).slots.count == 2)
+        #expect((try? Repository.open(r.place, password: word)) != nil)
+    }
+
+    /// A bad cable: what was marked as damaged reads well later.
+    @Test func damageThatGoesAway() throws {
+        let b = try Box()
+        var d = Dice(8)
+        b.write("D/a", d.data(300_000)); b.write("D/b", d.data(300_000))
+        let r = try b.make(cache: true)
+        try b.save(r, [b.path("D")])
+        let p = r.place.path + "/" + Place.pack(try #require(r.packs.first { $0.value.kind == 1 }?.key))
+        Self.flip(p, 100_000)
+        let q = try b.open(r, cache: true), t = try Check.everything(q)
+        #expect(t.affectedCount == 1 && t.spots == 1)
+        try q.saveCache()
+        Self.flip(p, 100_000)
+        let x = try b.open(r, cache: true)
+        #expect(try Check.known(x).1 == 1, "still marked")
+        #expect(try b.bring(x, x.states[0], to: "x").isWhole)
+        #expect(b.read("x/D/a") == b.read("D/a") && b.read("x/D/b") == b.read("D/b"))
+        let y = try b.open(r, cache: true)
+        #expect(try Check.everything(y).isGood)
+        #expect(try Check.known(y).1 == 0)
+    }
+    /// Damage that no file needs any more is damage all the same.
+    @Test func damageNoFileNeeds() throws {
+        let b = try Box(), r = try b.make()
+        b.write("D/a", "aaa")
+        try b.save(r, [b.path("D")])
+        let p = r.place.path + "/" + Place.pack(try #require(r.packs.first { $0.value.kind == 1 }?.key))
+        Self.flip(p, 45)
+        let q = try b.open(r)
+        #expect(try Check.everything(q).affectedCount == 1)
+        // The next backup stores the block again; the bad place stays
+        try b.save(q, [b.path("D")])
+        let t = try Check.everything(try b.open(r))
+        #expect(t.affectedCount == 0 && t.spots == 1 && !t.isGood && !t.words.contains("No damage") && t.words.contains("1 damaged place was found. No file is lost"), "\(t.words)")
     }
 
     @Test func aRealPasswordTakesTime() throws {
