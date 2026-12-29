@@ -87,9 +87,8 @@ struct KeyFile: Equatable {
         var s = Slot(kind: kind.rawValue, derivation: 1, rounds: rounds, salt: .random(32), nonce: Data(), wrapped: Data())
         let b = try AES.GCM.seal(main.withUnsafeBytes { Data($0) }, using: Self.derive(secret, salt: s.salt, rounds: rounds), authenticating: Self.magic + id + s.head)
         (s.nonce, s.wrapped) = (Data(b.nonce), b.ciphertext + b.tag)
-        // Codes that were shown but never confirmed do not pile up; the oldest is the one that was
-        let same = slots.filter { $0.kind == kind.rawValue }
-        if same.count >= 8 { slots.removeAll { $0.kind == kind.rawValue && $0 != same[0] } }
+        // None is dropped to make room: the user may hold any of them
+        guard slots.count < 200 else { throw Trouble.file("Too many unfinished passwords and codes", EMFILE) }
         slots.append(s)
     }
     /// Leaves only this slot of its kind.

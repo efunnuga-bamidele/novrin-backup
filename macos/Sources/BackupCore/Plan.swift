@@ -83,7 +83,7 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
     public var notes: [Omission] = [], noteCount = 0
     public var states: [Known] = []
     /// States that are gone without this app having deleted them.
-    public var lost: [Date] = []
+    public var lost: [Known] = []
     public var tests: [Check.Result] = []
     /// What cannot be brought back, by what is known now.
     public var affected: [Check.Affected] = [], affectedCount = 0
@@ -106,7 +106,7 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
     /// Whether a backup should start now. After a try that failed or was stopped half an hour goes by first.
     public func isDue(_ now: Date = .now, calendar: Calendar = .current) -> Bool {
         guard !folders.isEmpty, let next = when.next(after: lastState.flatMap { Self.isAhead($0, now) ? nil : $0 }, calendar: calendar), next <= now else { return false }
-        if let lastTry, lastTry > lastState ?? .distantPast, now.timeIntervalSince(lastTry) < 1_800, now >= lastTry { return false }
+        if let lastTry, lastTry > lastState.flatMap({ Self.isAhead($0, now) ? nil : $0 }) ?? .distantPast, now.timeIntervalSince(lastTry) < 1_800, now >= lastTry { return false }
         return true
     }
     /// Whether it should start because its disk was just connected.
@@ -176,16 +176,14 @@ public struct Work: Sendable {
     }
 
     private func lookedAt(_ r: Repository, _ p: inout Plan) throws {
-        let there = Set(r.states.map(\.name)).union(r.badStates)
-        // What was missing may be back
-        p.lost.removeAll { d in r.states.contains { $0.started == d } }
         p.spots = max(p.spots, r.badPacks.count)
         if r.hasLosses { try countDamage(r, &p) }
-        for k in p.states where !there.contains(k.name) && !p.lost.contains(k.date) { p.lost.append(k.date) }
         remember(r, &p)
     }
     private func remember(_ r: Repository, _ p: inout Plan) {
-        let old = p.states
+        let old = p.states + p.lost, there = Set(r.states.map(\.name)).union(r.badStates)
+        // What was missing may be back; what is gone without having been deleted here is missing, whenever that is noticed
+        p.lost = old.filter { !there.contains($0.name) && !r.removed.contains($0.name) }
         p.states = r.states.map { .init(name: $0.name, date: $0.started) } + r.badStates.compactMap { n in old.first { $0.name == n } }
         p.damagedStates = r.badStates.count
         (p.size, p.free, p.total) = (r.size, r.place.free, r.place.total)
@@ -232,8 +230,9 @@ public struct Work: Sendable {
     }
     private func thin(_ r: Repository, _ lock: Lock, _ p: inout Plan, _ now: Date, _ watch: Watch) throws {
         defer { remember(r, &p) }
-        let t = try Thinning.run(r, p.rule, lock: lock, now: now, known: Dictionary(p.states.map { ($0.name, $0.date) }, uniquingKeysWith: { a, _ in a }), mayFree: p.lost.isEmpty, watch: watch)
+        let t = try Thinning.run(r, p.rule, lock: lock, now: now, known: Dictionary(p.states.map { ($0.name, $0.date) }, uniquingKeysWith: { a, _ in a }), mayFree: p.lost.isEmpty, expected: Set(p.states.map(\.name)), watch: watch)
         (p.lastThin, p.thinTrouble) = (now, t.trouble)
+        p.spots = max(0, p.spots - t.healed)
         if t.states > 0, p.affectedCount > 0 { try countDamage(r, &p) }
     }
     public func thin(_ p: inout Plan, _ keys: Keys, now: Date = .now, watch: Watch = Watch()) throws {

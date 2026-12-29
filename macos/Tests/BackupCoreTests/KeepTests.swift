@@ -153,7 +153,7 @@ import Testing
         #expect(p.warnings(isThere: false, now: now).allSatisfy { !$0.isBad })
         p.lastState = now - 8 * 86_400
         #expect(texts().contains("8 days old") && p.warnings(isThere: false, now: now).allSatisfy(\.isBad))
-        (p.free, p.total, p.affectedCount, p.noteCount, p.lost, p.lastTrouble) = (1_000_000, 1_000_000_000, 3, 2, [now], "x")
+        (p.free, p.total, p.affectedCount, p.noteCount, p.lost, p.lastTrouble) = (1_000_000, 1_000_000_000, 3, 2, [.init(name: "s", date: now)], "x")
         for t in ["nearly full", "3 files cannot be brought back", "2 things were not saved", "1 state is gone", "failed: x"] { #expect(texts().contains(t)) }
     }
 
@@ -162,6 +162,10 @@ import Testing
         let now = Date.now
         (p.when, p.lastState) = (.hourly, now + 4 * 365 * 86_400)
         #expect(p.isDue(now) && p.warnings(isThere: true, now: now).contains { $0.isBad && $0.text.contains("in the future") })
+        // A try that was stopped waits here too
+        p.lastTry = now - 60
+        #expect(!p.isDue(now) && p.isDue(now + 1_900))
+        p.lastTry = nil
         p.lastState = now + 60
         #expect(!p.isDue(now) && p.warnings(isThere: true, now: now).isEmpty)
         (p.lastState, p.made) = (now, now + 4 * 365 * 86_400)
@@ -182,7 +186,11 @@ import Testing
         try w.thin(&p, keys)
         #expect(p.lost.count == 1 && p.thinTrouble?.contains("missing") == true)
         try FileManager.default.moveItem(atPath: b.path("aside"), toPath: file)
+        // As after a new start of the app, with dates as its list writes them
         p.rule.isOn = false
+        let e = JSONEncoder(), d = JSONDecoder()
+        (e.dateEncodingStrategy, d.dateDecodingStrategy) = (.iso8601, .iso8601)
+        p = try d.decode(Plan.self, from: e.encode(p))
         try w.test(&p, keys, everything: true)
         #expect(p.lost.isEmpty && p.tests[0].isGood && p.states.count == 2)
         let q = try b.open(r)
@@ -196,6 +204,46 @@ import Testing
         try w.thin(&p, keys)
         #expect(p.thinTrouble == nil)
         #expect(try Check.everything(try b.open(r)).isGood)
+    }
+
+    /// It goes away in the middle of a backup, after the app has looked.
+    @Test func aStateThatGoesWhileTheBackupRuns() throws {
+        let b = try Box(), r = try b.make(), w = Work(owner: "me", cache: nil)
+        var p = Plan(folders: [b.path("D")], spot: Spot(path: r.place.path), repository: r.id)
+        p.rule.isOn = false
+        let keys = try w.unlock(p, .password(word))
+        b.write("D/a", "one"); try w.backUp(&p, keys)
+        let file = r.place.path + "/" + Place.state(p.states[0].name), aside = b.path("aside")
+        p.rule.isOn = true
+        b.write("D/a", "two")
+        try w.backUp(&p, keys) { try! FileManager.default.moveItem(atPath: file, toPath: aside); return true }
+        #expect(p.lost.count == 1 && p.thinTrouble != nil && p.states.count == 1)
+        try FileManager.default.moveItem(atPath: aside, toPath: file)
+        try w.test(&p, keys, everything: true)
+        #expect(p.lost.isEmpty && p.states.count == 2 && p.tests[0].isGood)
+    }
+    /// The damaged place goes once everything in its pack is whole elsewhere, and the warning with it.
+    @Test func healedDamageGoes() throws {
+        let b = try Box(), r = try b.make(), w = Work(owner: "me", cache: URL(fileURLWithPath: b.path("cache")))
+        var p = Plan(folders: [b.path("D")], spot: Spot(path: r.place.path), repository: r.id), d = Dice(31)
+        p.rule.isOn = false
+        let keys = try w.unlock(p, .password(word))
+        b.write("D/a", d.data(100_000)); b.write("D/b", d.data(100_000)); try w.backUp(&p, keys)
+        let pack = try #require(try b.open(r).packs.first { $0.value.kind == 1 }?.key), file = r.place.path + "/" + Place.pack(pack)
+        DamageTests.flip(file, 50_000)
+        try w.test(&p, keys, everything: true)
+        #expect(p.affectedCount == 1)
+        // Not whole anywhere else yet: the pack stays
+        try w.thin(&p, keys)
+        #expect(FileManager.default.fileExists(atPath: file) && p.spots == 1)
+        try w.backUp(&p, keys)
+        #expect(p.affectedCount == 0 && p.spots == 1)
+        try w.thin(&p, keys)
+        #expect(!FileManager.default.fileExists(atPath: file) && p.spots == 0)
+        try w.test(&p, keys, everything: true)
+        #expect(p.tests[0].isGood && p.states.count == 2)
+        let q = try b.open(r)
+        for s in q.states { #expect(try b.bring(q, s, to: s.name).isWhole); #expect(b.read(s.name + "/D/a") == b.read("D/a") && b.read(s.name + "/D/b") == b.read("D/b")) }
     }
 
     /// Damage stays named until it is over, however many good samples come after it.

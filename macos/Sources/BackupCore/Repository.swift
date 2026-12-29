@@ -349,7 +349,9 @@ public final class Repository {
     }
     /// Whether all packs that are known are really there, with their right size.
     func packsAreThere() throws -> Bool { try packs.allSatisfy { try place.size(Place.pack($0.key)) == $0.value.size } }
-    func remove(state: String) throws { try place.remove(Place.state(state)); snapshots[state] = nil; badStates.remove(state) }
+    /// States that were deleted here on purpose; all others that are no longer there are missing.
+    private(set) var removed: Set<String> = []
+    func remove(state: String) throws { removed.insert(state); try place.remove(Place.state(state)); snapshots[state] = nil; badStates.remove(state) }
     func remove(packs names: [String]) throws {
         defer { open = []; build() }
         for n in names { precondition(packs[n] != nil); try place.remove(Place.pack(n)); packs[n] = nil }

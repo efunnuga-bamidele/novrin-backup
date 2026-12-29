@@ -87,6 +87,18 @@ import Testing
         m.lookAround()
         #expect(await wait { m.plan(id)!.states.count == 2 && !m.isWorking }, "it came back")
     }
+    /// The clock looked for a test that was due, and so was the first to see the disk.
+    @Test func aDiskThatTheClockSeesFirst() async throws {
+        defer { end() }
+        let m = model(), id = try await made(m, when: .connected)
+        m.run(.backup, id); await done(m)
+        try FileManager.default.moveItem(atPath: base.path + "/disk", toPath: base.path + "/away")
+        m.lookAround(); #expect(await wait { m.there[id] == false })
+        m.change(id) { $0.lastState = .now - 7_200 }
+        try FileManager.default.moveItem(atPath: base.path + "/away", toPath: base.path + "/disk")
+        m.tick(.now + 8 * 86_400)
+        #expect(await wait { m.plan(id)!.states.count == 2 && !m.isWorking })
+    }
     /// The disk was there first, the password came later; or a sheet was open.
     @Test func aDiskThatWasConnectedWhileLocked() async throws {
         defer { end() }

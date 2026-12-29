@@ -145,7 +145,11 @@ final class Gate: @unchecked Sendable {
             guard looking.insert(p.id).inserted else { continue }
             Task {
                 let isThere = (try? await apart { _ = try p.spot.open(p.repository) }) != nil
+                let was = there[p.id] ?? false
                 (there[p.id], looking) = (isThere, looking.subtracting([p.id]))
+                // It was connected just now, and this look was the first to see it
+                if isThere, !was { waiting.insert(p.id); startWaiting() }
+                if again.remove(p.id) != nil, !isThere { lookAround() }
                 // A place that is not connected is a warning, not a failure
                 if isThere { startByItself(kind, p.id) }
                 badge()

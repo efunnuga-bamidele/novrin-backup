@@ -40,18 +40,25 @@ public struct Rule: Codable, Equatable, Sendable {
 public enum Thinning {
     public struct Result: Equatable, Sendable, Codable {
         public var states = 0, freed: Int64 = 0
+        /// Damaged places that went with their packs, because everything needed is whole elsewhere.
+        public var healed = 0
         /// Why no space was freed.
         public var trouble: String?
         public init() {}
     }
 
     /// Deletes the states the rule does not keep, then the packs that no state needs any more.
-    /// `mayFree`: false while states are missing that the app did not delete. They may come back, so what only they need stays.
+    /// `mayFree`: false while states are missing that the app did not delete. They may come back, so then nothing is deleted.
+    /// `expected`: the states that were there when the app last looked, to notice one that went away since.
     /// `known`: dates of states whose file is damaged, as the app remembers them.
-    public static func run(_ repo: Repository, _ rule: Rule, lock: Lock, now: Date = .now, known: [String: Date] = [:], mayFree: Bool = true, watch: Watch = Watch()) throws -> Result {
+    public static func run(_ repo: Repository, _ rule: Rule, lock: Lock, now: Date = .now, known: [String: Date] = [:], mayFree: Bool = true, expected: Set<String> = [], watch: Watch = Watch()) throws -> Result {
         var r = Result()
         try lock.confirm()
         try repo.refresh()
+        guard mayFree, expected.isSubset(of: Set(repo.states.map(\.name)).union(repo.badStates)) else {
+            r.trouble = "States are missing that this app did not delete. Nothing is thinned out until they are back or you say that you know about them."
+            return r
+        }
         try repo.removeParts()
         let whole = repo.states.map { Rule.Dated(name: $0.name, date: $0.started, folders: Set($0.folders.map(\.path))) }
         let keep = rule.keeps(whole, now: now)
@@ -69,8 +76,6 @@ public enum Thinning {
         try repo.place.flushFolder("states")
         guard repo.badStates.isEmpty else { r.trouble = "A state is damaged, so it is not known what it needs. No space was freed."; return r }
 
-        guard mayFree else { r.trouble = "States are missing that this app did not delete. What they need is kept, and no space is freed, until you say that you know about them."; return r }
-
         // Every block that any state needs, read anew from the target
         let needed: Set<BlockID>
         do { needed = try needs(repo, watch: watch) } catch let e as Trouble {
@@ -84,7 +89,11 @@ public enum Thinning {
         for (name, k) in repo.packs.sorted(by: { $0.value.size > $1.value.size }) {
             var alive: Int64 = 0
             for (n, i) in k.items.enumerated() where needed.contains(i.id) && !k.bad.contains(Int32(n)) && home.insert(i.id).inserted { alive += Int64(i.length) + 16 }
-            if !k.bad.isEmpty { continue }
+            // A damaged pack is written anew when what is damaged in it is not needed or whole elsewhere. Otherwise it stays: it may read well again
+            if !k.bad.isEmpty {
+                if try k.items.enumerated().allSatisfy({ n, i in try !k.bad.contains(Int32(n)) || !needed.contains(i.id) || repo.isWhole(i.id, besides: [name]) }) { thin.append(name) }
+                continue
+            }
             if alive == 0 { gone.append(name) } else if alive < (k.size - Pack.head) / 2 { thin.append(name) }
         }
         // `home` counted blocks of damaged packs too; a pack that only repeats those is deleted, since the block there is whole as far as is known.
@@ -120,6 +129,7 @@ public enum Thinning {
             try lock.renew()
             try lock.confirm()
             r.freed += repo.packs[name]?.size ?? 0
+            r.healed += repo.packs[name]?.bad.count ?? 0
             try repo.remove(packs: [name])
         }
         return r

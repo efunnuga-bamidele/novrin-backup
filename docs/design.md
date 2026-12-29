@@ -195,7 +195,7 @@ Order:
 
 A crash at any point leaves states that are whole; what is left over goes the next time. Only files whose names have exactly the app's form are ever deleted, and a pack only when its directory opened with the key of this backup.
 
-If a state is missing that the app did not delete, no pack is deleted until the user has said that they know: the state may come back. A pack that is about to go does not count as the other copy of a block.
+If a state is missing that the app did not delete, also one that went away while the backup was running, nothing is deleted until the user has said that they know: the state may come back. A pack that is about to go does not count as the other copy of a block.
 
 A backup that is opened anew (another Mac, or taken out of the list) starts with thinning off, because the rule is not written in the backup.
 
@@ -228,7 +228,7 @@ Hourly, daily or weekly at a time, or when the disk is connected; only while the
 
 Quitting stops a running backup, test or restore between two blocks and waits for it. What a stopped backup had already written is used by the next one or cleaned up by the thinning.
 
-Damage stays named until it is over, not only until the next good sample. A block marked as damaged is tried again when nothing else has it, and a full test takes back marks that are no longer true (a bad cable).
+A damaged pack is written anew by the thinning once everything damaged in it is whole elsewhere or no longer needed; one whose directory does not open is never deleted, so it stays named. Damage stays named until it is over, not only until the next good sample. A block marked as damaged is tried again when nothing else has it, and a full test takes back marks that are no longer true (a bad cable).
 
 Warnings: last backup older than the user's limit (7 days at first), or dated in the future, place missing, disk full or nearly full, files not saved, states missing, damage.
 

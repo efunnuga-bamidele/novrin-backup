@@ -185,7 +185,7 @@ import Testing
             #expect(opens(old), "at \(n), mended")
         }
         #expect((5...13).contains(failed))
-        #expect(try KeyFile(try r.place.read("keys")).slots.count <= 10)
+        #expect(try KeyFile(try r.place.read("keys")).slots.count > 9, "none is dropped")
         // Shown, but the app ended before “Done”: both work
         let new = try r.makeCode(rounds: few)
         #expect(opens(old) && opens(new))
