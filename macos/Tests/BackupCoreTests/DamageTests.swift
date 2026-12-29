@@ -80,8 +80,9 @@ import Testing
         #expect(try Check.everything(try b.open(r)).affected.map(\.path) == [b.path("D")])
         #expect(try b.bring(try b.open(r), r.states[0], to: "x").failedCount == 1)
         // The next backup is whole again, and with it the content of the old state. The old listing is only there again if it comes out
-        // the same to the last byte; more than two seconds later it does not, because the files no longer count as just changed
-        Thread.sleep(forTimeInterval: 3)
+        // the same to the last byte; later it does not, because the files no longer count as just changed. That goes by whole seconds, so it
+        // can take up to four
+        Thread.sleep(forTimeInterval: 4.2)
         try b.save(try b.open(r), [b.path("D")])
         let q = try b.open(r), t = try Check.everything(q)
         #expect(t.affected.map(\.path) == [b.path("D")] && t.affected[0].states == [q.states[1].started], "\(t)")
