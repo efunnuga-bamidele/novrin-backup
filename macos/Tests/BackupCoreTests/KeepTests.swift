@@ -211,7 +211,8 @@ import Testing
         DamageTests.flip(r.place.path + "/" + Place.state(p.states[0].name), 60)
         for _ in 0..<2 { b.write("D/a", "\(UUID())"); try w.backUp(&p, keys); #expect(p.tests[0].isGood && bad().contains("1 state of the backup is damaged"), "\(bad())") }
         // A pack that is gone
-        let pack = try #require(try b.open(r).packs.first { $0.value.kind == 1 }?.key), file = r.place.path + "/" + Place.pack(pack), was = p.affectedCount
+        let q = try b.open(r), needs = try #require(try q.listing(q.states[0].folders[0].entry).first).content[0]
+        let pack = try #require(q.packs.first { $0.value.items.contains { $0.id == needs } }?.key), file = r.place.path + "/" + Place.pack(pack), was = p.affectedCount
         try FileManager.default.moveItem(atPath: file, toPath: b.path("aside"))
         b.write("D/a", "\(UUID())"); try w.backUp(&p, keys)
         #expect(was == 0 && p.affectedCount == 1 && bad().contains("1 file cannot"))
