@@ -216,13 +216,22 @@ A crash at any point leaves states that are whole; what is left over goes the ne
 
 `~/Library/Application Support/Novrin Backup`: the plans, the last results, and for each backup a copy of the directories of all packs and of the list of states, encrypted with a key made from the main key (`cache`). It only saves time: whether a pack is there and has the right size is looked up each time, and its content is checked when read. If it is damaged or gone it is made again.
 
-The password is kept only in memory, as the main key, while the app is open. With the switch “Remember the password on this Mac” it is put in the login Keychain.
+The password is kept only in memory, as the main key, while the app is open. With the switch “Keep the password in the Keychain”, off at first, it is put in the login Keychain.
 
 ## Times
 
-Hourly, daily or weekly at a time, or when the disk is connected; only while the app is open. A time that was missed is made up for when the app is open again and the place is there. After a failure it tries again after 30 minutes, or when a disk is connected.
+Hourly, daily or weekly at a time, or when the disk is connected; only while the app is open. A time that was missed is made up for when the app is open again and the place is there. After a try that failed or was stopped it waits 30 minutes; after a test that failed or was stopped, 6 hours. When something is due the app first looks whether the place is there; a place that is not connected is a warning, not a failure. Nothing starts by itself while a sheet about the password or the recovery code is open, or while the backup is locked.
+
+Quitting stops a running backup, test or restore between two blocks and waits for it. What a stopped backup had already written is used by the next one or cleaned up by the thinning.
 
 Warnings: last backup older than the user's limit (7 days at first), place missing, disk full or nearly full, files not saved, states missing, damage.
+
+## The window
+
+- **Backup**: each plan with its last state, warnings, last test, folders and what was not saved. **Restore**: dates, folders, search, look at a file, bring back. **Tests**. **Settings**.
+- What is brought back is taken from the list as it is on the screen now: after choosing another date the old list is emptied at once, so that a file of the date before cannot be brought back by mistake.
+- While something is brought back, nothing is thinned out.
+- Keychain, Trash, login item and file dialogs are behind one small type (`Outside`), so that trials and tests use invented ones. A debug build does not start without a folder of its own.
 
 ## Later
 

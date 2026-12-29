@@ -35,7 +35,7 @@ public enum Check {
             var s: String
             switch kind {
             case .sample:
-                s = files == 0 ? "No file was read back." : "\(n(files, "file", "files")) of \(ofFiles.formatted()) read back (\(size)). \(withOriginal == files ? (files == 1 ? "It was" : "All were") + " compared with the file on this Mac." : "\(withOriginal.formatted()) compared with the files on this Mac, \((files - withOriginal).formatted()) with the fingerprint made when they were saved.")"
+                s = files == 0 ? "No file was read back." : "\(n(files, "file", "files")) of \(ofFiles.formatted()) read back (\(size)). \(withOriginal == files ? (files == 1 ? "It was compared with the file on this Mac." : "All were compared with the files on this Mac.") : "\(withOriginal.formatted()) compared with the files on this Mac, \((files - withOriginal).formatted()) with the fingerprint made when they were saved.")"
                 if tooLarge > 0 { s += " \(n(tooLarge, "file is", "files are")) too large for a sample and only in the full test." }
             case .everything:
                 s = isStopped ? "\(size) read back before it was stopped." : "Everything in the backup was read back: \(n(states, "state", "states")), \(n(files, "file", "different files")), \(size)."

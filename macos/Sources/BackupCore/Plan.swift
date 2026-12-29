@@ -57,7 +57,10 @@ extension Result { var failure: Failure? { if case .failure(let e) = self { e } 
 
 /// What the app remembers about one backup.
 public struct Plan: Codable, Equatable, Sendable, Identifiable {
-    public struct Known: Codable, Equatable, Sendable { public var name: String, date: Date }
+    public struct Known: Codable, Equatable, Sendable {
+        public var name: String, date: Date
+        public init(name: String, date: Date) { (self.name, self.date) = (name, date) }
+    }
     public var id = UUID()
     public var folders: [String] = [], leaveOut: [String] = []
     public var spot: Spot, repository: Data
@@ -82,16 +85,18 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
     public var readsAll = false
     public var lastThin: Date?, thinTrouble: String?
     public var size: Int64 = 0, free: Int64?, total: Int64?
+    /// The last test that did not come to its end, and why, if it was not the user who stopped it.
+    public var lastTestTry: Date?, testTrouble: String?
 
     public init(folders: [String], spot: Spot, repository: Data) { (self.folders, self.spot, self.repository) = (folders, spot, repository) }
     public var name: String { (spot.path as NSString).pathComponents.dropFirst().first == "Volumes" ? (spot.path as NSString).pathComponents.dropFirst(2).first ?? "Backup" : ((spot.path as NSString).deletingLastPathComponent as NSString).lastPathComponent }
     public var lastSample: Check.Result? { tests.first { $0.kind == .sample } }
     public var lastFull: Check.Result? { tests.first { $0.kind == .everything && !$0.isStopped } }
 
-    /// Whether a backup should start now. After a failure half an hour goes by first.
+    /// Whether a backup should start now. After a try that failed or was stopped half an hour goes by first.
     public func isDue(_ now: Date = .now, calendar: Calendar = .current) -> Bool {
         guard !folders.isEmpty, let next = when.next(after: lastState, calendar: calendar), next <= now else { return false }
-        if let lastTry, lastTrouble != nil, now.timeIntervalSince(lastTry) < 1_800, now >= lastTry { return false }
+        if let lastTry, lastTry > lastState ?? .distantPast, now.timeIntervalSince(lastTry) < 1_800, now >= lastTry { return false }
         return true
     }
     /// Whether it should start because its disk was just connected.
@@ -102,11 +107,25 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
     }
     public func isTestDue(_ now: Date = .now) -> Bool {
         guard lastState != nil, let s = testEvery.seconds else { return false }
-        let last = (testsAll ? tests.first { $0.kind == .everything } : tests.first)?.date ?? made
+        if let lastTestTry, now >= lastTestTry, now.timeIntervalSince(lastTestTry) < 6 * 3_600 { return false }
+        let last = tests.first { !$0.isStopped && (!testsAll || $0.kind == .everything) }?.date ?? made
         return now.timeIntervalSince(last) > s
     }
 
-    public struct Warning: Equatable, Sendable, Identifiable { public var text: String, isBad: Bool; public var id: String { text } }
+    /// Takes over what happened in a piece of work, and leaves what the user may have changed meanwhile.
+    public mutating func take(_ x: Plan) {
+        (lastState, lastTry, lastTrouble) = (x.lastState, x.lastTry, x.lastTrouble)
+        (lastFiles, lastBytes, lastAdded) = (x.lastFiles, x.lastBytes, x.lastAdded)
+        (notes, noteCount, states, lost, tests) = (x.notes, x.noteCount, x.states, x.lost, x.tests)
+        (affected, affectedCount, readsAll, lastThin, thinTrouble) = (x.affected, x.affectedCount, x.readsAll, x.lastThin, x.thinTrouble)
+        (size, free, total, spot, lastTestTry, testTrouble) = (x.size, x.free, x.total, x.spot, x.lastTestTry, x.testTrouble)
+    }
+
+    public struct Warning: Equatable, Sendable, Identifiable {
+        public var text: String, isBad: Bool
+        public var id: String { text }
+        public init(text: String, isBad: Bool) { (self.text, self.isBad) = (text, isBad) }
+    }
     /// Everything the user should know, the worst first. `isThere`: whether the place was found just now.
     public func warnings(isThere: Bool, now: Date = .now) -> [Warning] {
         var w: [Warning] = []
@@ -117,9 +136,10 @@ public struct Plan: Codable, Equatable, Sendable, Identifiable {
         if !lost.isEmpty { bad("\(lost.count) \(lost.count == 1 ? "state is" : "states are") gone from the backup, and this app did not delete \(lost.count == 1 ? "it" : "them").") }
         if let last = lastState { let d = now.timeIntervalSince(last) / 86_400; if d > Double(oldDays) { bad("The last backup is \(Int(d)) days old.") } } else if !folders.isEmpty { bad("There is no backup yet.") }
         if let lastTrouble { bad("The last try failed: \(lastTrouble)") }
+        if let testTrouble { bad("The last test could not be made: \(testTrouble)") }
         if !isThere { w.append(Warning(text: "The place of the backup is not connected.", isBad: lastState.map { now.timeIntervalSince($0) > Double(oldDays) * 86_400 } ?? true)) }
         if let free, let total, lastTrouble != Trouble.full.errorDescription, free < min(10_000_000_000, total / 20) { bad("The disk of the backup is nearly full: \(free.formatted(.byteCount(style: .file))) left.") }
-        if noteCount > 0 { w.append(Warning(text: "\(noteCount.formatted()) \(noteCount == 1 ? "thing was" : "things were") not saved, or not well. They are named below.", isBad: true)) }
+        if noteCount > 0 { w.append(Warning(text: "\(noteCount.formatted()) \(noteCount == 1 ? "thing was" : "things were") not saved, or not well. \(noteCount == 1 ? "It is" : "They are") named below.", isBad: true)) }
         if let thinTrouble { w.append(Warning(text: thinTrouble, isBad: false)) }
         return w
     }
@@ -164,6 +184,7 @@ public struct Work: Sendable {
 
     /// A backup, then the test of a sample, then once a day the thinning.
     public func backUp(_ p: inout Plan, _ keys: Keys, thorough: Bool = false, now: Date = .now, watch: Watch = Watch(), mayThin: () -> Bool = { true }) throws {
+        let began = Date.now
         p.lastTry = now
         do {
             let r = try open(p, keys)
@@ -181,7 +202,12 @@ public struct Work: Sendable {
                 if p.testsAfter { let t = try Check.sample(r, after: b, watch: watch); add(t, &p); if !t.isGood || p.affectedCount > 0 { try countDamage(r, &p) } } else if p.affectedCount > 0 { try countDamage(r, &p) }
                 if p.rule.isOn, p.lastThin.map({ now.timeIntervalSince($0) > 86_000 || $0 > now }) ?? true, mayThin() { try thin(r, lock, &p, now, watch) }
             } catch Trouble.stopped { } catch { p.thinTrouble = "After the backup something went wrong: \(error.localizedDescription)" }
-        } catch Trouble.stopped { throw Trouble.stopped } catch { p.lastTrouble = error.localizedDescription; throw error }
+        } catch {
+            // Half an hour from the end of the try, not from its beginning
+            p.lastTry = now + Date.now.timeIntervalSince(began)
+            if error as? Trouble != .stopped { p.lastTrouble = error.localizedDescription }
+            throw error
+        }
     }
     private func thin(_ r: Repository, _ lock: Lock, _ p: inout Plan, _ now: Date, _ watch: Watch) throws {
         defer { remember(r, &p) }
@@ -197,6 +223,15 @@ public struct Work: Sendable {
         try thin(r, lock, &p, now, watch)
     }
     public func test(_ p: inout Plan, _ keys: Keys, everything: Bool, watch: Watch = Watch()) throws {
+        do {
+            try reallyTest(&p, keys, everything, watch)
+            (p.lastTestTry, p.testTrouble) = (p.tests.first?.isStopped == true ? .now : nil, nil)
+        } catch {
+            (p.lastTestTry, p.testTrouble) = (.now, error as? Trouble == .stopped ? nil : error.localizedDescription)
+            throw error
+        }
+    }
+    private func reallyTest(_ p: inout Plan, _ keys: Keys, _ everything: Bool, _ watch: Watch) throws {
         let r = try open(p, keys)
         lookedAt(r, &p)
         defer { try? r.saveCache() }

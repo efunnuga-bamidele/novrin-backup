@@ -296,12 +296,12 @@ def show(name):
     return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in text)
 
 
-def show_time(seconds):
+def show_time(ms):
     try:
-        moment = datetime.datetime(1970, 1, 1) + datetime.timedelta(milliseconds=seconds)
+        moment = datetime.datetime(1970, 1, 1) + datetime.timedelta(milliseconds=ms)
         return moment.isoformat() + "Z"
     except OverflowError:
-        return "%d milliseconds since 1970" % seconds
+        return "%d milliseconds since 1970" % ms
 
 
 def note(text):
@@ -1008,9 +1008,9 @@ def test_reading(top):
             with_length(b"large") + b"\x01" + u64(len(value)) + with_count(ids[2:])]))
     empty = made.folder_entry(b"Empty", 0o700)
     # The newer state is written first, so that sorting by name or by age of the file is noticed.
-    new = made.state(1700000100, 2, size, [(b"/x/Documents", documents), (b"/x/Empty", empty)],
+    new = made.state(1700000100000, 2, size, [(b"/x/Documents", documents), (b"/x/Empty", empty)],
                      [(b"/x/pipe", 6, b"a pipe")])
-    old = made.state(1700000000, 0, 0, [(b"/x/Empty", empty)])
+    old = made.state(1700000000000, 0, 0, [(b"/x/Empty", empty)])
     backup = made.folder
     made.write("states/unfinished.part", b"x")
     made.write("packs/ab/.DS_Store", b"x")
@@ -1023,7 +1023,7 @@ def test_reading(top):
     code, out, err = call(backup, "--state", "newest", "--describe")
     d = json.loads(out)
     expect((code, err) == (0, ""), "--describe")
-    expect((d["started"], d["finished"], d["files"], d["bytes"], d["added"]) == (1700000100, 1700000109, 2, size, size)
+    expect((d["started"], d["finished"], d["files"], d["bytes"], d["added"]) == (1700000100000, 1700000100009, 2, size, size)
            and d["notes"] == [{"path": b"/x/pipe".hex(), "reason": 6, "words": "a pipe"}] and d["notes_all"] == 2, "--describe, state")
     link, sub, text = d["folders"][0]["children"]
     expect(link["goes_to"] == b"../../nowhere".hex() and d["folders"][1]["children"] == [], "--describe, link and empty folder")

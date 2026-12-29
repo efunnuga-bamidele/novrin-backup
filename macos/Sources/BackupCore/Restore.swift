@@ -3,7 +3,7 @@ import Foundation
 /// Brings files back into a folder. Never writes over anything.
 public final class Restore {
     /// What happens with a file whose name is taken.
-    public enum Clash: String, Sendable, CaseIterable { case keepBoth, leave, replace }
+    public enum Clash: String, Sendable, CaseIterable, Identifiable { case keepBoth, leave, replace; public var id: String { rawValue } }
     public struct Item: Sendable, Equatable {
         public var entry: Entry
         /// Where it was; only for messages.

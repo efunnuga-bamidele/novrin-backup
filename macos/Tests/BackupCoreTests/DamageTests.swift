@@ -88,7 +88,7 @@ import Testing
         let b = try Box()
         b.write("D/a", "aaa"); b.write("D/b", "bbb")
         let r = try b.make(), one = try b.save(r, [b.path("D")]), t = try Check.sample(r, after: one)
-        #expect(t.isGood && t.files == 2 && t.withOriginal == 2 && t.ofFiles == 2 && t.words.contains("compared with the file on this Mac"), "\(t)")
+        #expect(t.isGood && t.files == 2 && t.withOriginal == 2 && t.ofFiles == 2 && t.words.contains("All were compared with the files on this Mac"), "\(t)")
         b.write("D/a", "changed since")
         let u = try Check.sample(r, after: one)
         #expect(u.isGood && u.files == 2 && u.withOriginal == 1 && u.words.contains("fingerprint"))
